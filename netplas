@@ -1,0 +1,1684 @@
+#!/usr/bin/env bash
+# ============================================================
+#  GitHub: Netplas
+#  AmneziaWG Anti-Filter Tunnel v4.7 (Iran <-> Foreign)
+#  - Auto-detect SSH port on the Iran server (never lock yourself out)
+#  - Token v4.3 (S3/S4/MTU at the end) + backward compat with v4 / v4.2
+#  - S3/S4 only written when the installed amneziawg supports them
+#  - UDP buffer tuning, MTU in token (default 1280), auto UFW rule
+#  - Iran watchdog, richer diagnostics, zero-downtime peer update
+#  - Daily port rotation (10-port pool, switch 06:00 Iran time, both sides)
+#  - Emergency port switch, show token/pubkey, selective forwarding (Iran)
+#  - Multi-tunnel: awg0, awg1, ... each with its own subnet/services/locks/chain
+#  - NEW v4.7: overview table of ALL tunnels (option 8 / option 4 -> all)
+#  - NEW v4.7: per-tunnel LABEL
+#  - NEW v4.7: edit FWD_PORTS / KEEP_TCP_PORTS live, no reinstall (option 9)
+#  - NEW v4.7: automatic RPS tuning on the foreign server (option 10 / at install)
+#  - NEW v4.7: Quick-Add (option 11): add another Iran server in one step, paste its key right there
+# ============================================================
+
+set -uo pipefail
+
+CFG_DIR="/etc/amnezia/amneziawg"
+CIDR="30"
+KEEP_TCP_PORTS="22,80,443,10052"   # ports that must stay on the Iran server
+DEFAULT_MTU=1280
+TOKEN_VER="v4.5"
+
+WATCHDOG_BIN="/usr/local/bin/awg-watchdog.sh"
+WATCHDOG_UNIT="/etc/systemd/system/awg-watchdog@.service"
+ROTATE_BIN="/usr/local/bin/awg-rotate.sh"
+ROTATE_UNIT="/etc/systemd/system/awg-rotate@.service"
+RPS_BIN="/usr/local/bin/awg-rps.sh"
+RPS_UNIT="/etc/systemd/system/awg-rps.service"
+RPS_CRON="/etc/cron.d/awg-rps"
+PORTS=""
+UFW_PORTS=""
+LABEL=""
+
+USERSPACE=0
+USE_S34=0
+ROT_OFFSET=0
+FWD_MODE="all"
+FWD_PORTS=""
+
+# ---------- per-interface state (multi-tunnel) ----------
+set_iface() { # NAME -> every per-tunnel resource is derived from the name
+  IFACE=$1
+  CFG="${CFG_DIR}/${IFACE}.conf"
+  META="${CFG_DIR}/${IFACE}.meta"
+  LOCK="/run/awg-rotate-${IFACE}.lock"
+  LAST="/run/awg-rotate-${IFACE}.last"
+  DNAT_CHAIN="AWG_DNAT_${IFACE}"
+  WATCHDOG_CRON="/etc/cron.d/awg-watchdog-${IFACE}"
+  ROTATE_CRON="/etc/cron.d/awg-rotate-${IFACE}"
+}
+set_subnet() { # IDX -> 10.0.IDX.0/30  (.1 foreign, .2 Iran)
+  IDX=$1
+  IR_ADDR="10.0.${IDX}.2"
+  FR_ADDR="10.0.${IDX}.1"
+}
+set_iface awg0
+set_subnet 0
+
+# ---------- colors (safe when TERM is unset) ----------
+if [[ -t 1 ]] && command -v tput >/dev/null 2>&1 && tput setaf 1 >/dev/null 2>&1; then
+  CYAN=$(tput setaf 6); YELLOW=$(tput setaf 3); GREEN=$(tput setaf 2)
+  RED=$(tput setaf 1); BOLD=$(tput bold); RESET=$(tput sgr0)
+else
+  CYAN=""; YELLOW=""; GREEN=""; RED=""; BOLD=""; RESET=""
+fi
+info()  { echo "${CYAN}[*]${RESET} $*"; }
+ok()    { echo "${GREEN}[+]${RESET} $*"; }
+warn()  { echo "${YELLOW}[!]${RESET} $*"; }
+err()   { echo "${RED}[x]${RESET} $*" >&2; }
+die()   { err "$*"; exit 1; }
+
+banner() {
+  echo "${CYAN}${BOLD}"
+  echo "===================================="
+  echo "          GitHub: Netplas"
+  echo "  AmneziaWG Anti-Filter Tunnel v4.7"
+  echo "===================================="
+  echo "${RESET}"
+}
+
+[[ $EUID -eq 0 ]] || die "Run this script as root."
+
+# ---------- helpers ----------
+rnd() { # rnd MIN MAX  -> uniform-ish random integer
+  local min=$1 max=$2 span=$(( $2 - $1 + 1 ))
+  echo $(( min + ( $(od -An -N4 -tu4 /dev/urandom | tr -d ' ') % span ) ))
+}
+
+main_iface() {
+  ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}'
+}
+
+pub_ip() { curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true; }
+
+is_num() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+
+valid_mtu() { is_num "${1:-}" && (( $1 >= 576 && $1 <= 1500 )); }
+
+ask_mtu() { # sets MTU
+  local in
+  read -rp "Tunnel MTU [${DEFAULT_MTU}]: " in
+  MTU=${in:-$DEFAULT_MTU}
+  valid_mtu "$MTU" || die "Invalid MTU '${MTU}' (allowed: 576-1500)."
+}
+
+ask_label() { # sets LABEL (optional, shown in the overview table)
+  local in
+  read -rp "Label for this tunnel (optional, e.g. tehran-main) [none]: " in
+  in=${in//[^A-Za-z0-9_.-]/_}
+  LABEL=${in:0:14}
+}
+
+# ---------- daily port rotation ----------
+# Both servers derive the SAME port from (PSK + day number); nothing is sent
+# over the network. The "day" flips at 06:00 Iran time (UTC+3:30 = 02:30 UTC).
+# Every cycle of N days is a full shuffle of the pool, so no port repeats
+# inside a cycle.
+rot_port() { # rot_port [DAY_OFFSET] -> port for that day
+  local off=${1:-0} day n cycle pos p
+  local -a pool
+  read -ra pool <<< "${PORTS//,/ }"
+  n=${#pool[@]}; (( n > 0 )) || return 1
+  day=$(( ( $(date -u +%s) - 9000 ) / 86400 + off + ${ROT_OFFSET:-0} ))
+  cycle=$(( day / n )); pos=$(( day % n ))
+  for p in "${pool[@]}"; do
+    printf '%s %s\n' "$(printf '%s:%s:%s' "$PSK" "$cycle" "$p" | sha256sum | cut -c1-16)" "$p"
+  done | LC_ALL=C sort | sed -n "$((pos + 1))p" | cut -d' ' -f2
+}
+
+# Every UDP port already claimed by ANOTHER tunnel on this server: the current
+# PORT plus all entries of the rotation pool PORTS, read from each *.meta file.
+# One port per line, unique, sorted. (The tunnel being created has no .meta yet,
+# and $META is excluded anyway so re-runs never conflict with themselves.)
+used_ports() {
+  local f v
+  for f in "${CFG_DIR}"/*.meta; do
+    [[ -e "$f" && "$f" != "$META" ]] || continue
+    for v in PORT PORTS; do
+      sed -n "s/^${v}=//p" "$f" | head -n1 | tr ',' '\n'
+    done
+  done | grep -E '^[0-9]+$' | sort -un
+}
+
+port_in_use() { used_ports | grep -qx "${1:-x}"; } # PORT -> 0 if another tunnel uses it
+
+gen_ports() { # 10 unique random ports (not used by other tunnels) -> PORTS
+  local -a arr=(); local p x dup used
+  used=$(used_ports)
+  while (( ${#arr[@]} < 10 )); do
+    p=$(rnd 20000 60000); dup=0
+    for x in "${arr[@]:-}"; do [[ "$x" == "$p" ]] && dup=1; done
+    grep -qx "$p" <<< "$used" && dup=1
+    (( dup )) || arr+=("$p")
+  done
+  PORTS=$(IFS=,; echo "${arr[*]}")
+}
+
+ensure_time_sync() {
+  command -v timedatectl >/dev/null 2>&1 || { warn "timedatectl not found - make sure the clock is accurate (NTP)."; return 0; }
+  timedatectl set-ntp true >/dev/null 2>&1 || true
+  sleep 1
+  if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "yes" ]]; then
+    ok "System clock is NTP-synchronized."
+  else
+    warn "Clock is NOT confirmed NTP-synchronized. Port rotation needs both servers' clocks within a few seconds of each other."
+  fi
+}
+
+# ---------- SSH port protection (Iran) ----------
+add_keep_port() {
+  local p=$1
+  is_num "$p" && (( p >= 1 && p <= 65535 )) || return 1
+  case ",${KEEP_TCP_PORTS}," in *",${p},"*) return 0 ;; esac
+  KEEP_TCP_PORTS="${KEEP_TCP_PORTS},${p}"
+  ok "SSH port ${p} added to KEEP_TCP_PORTS."
+}
+
+ensure_ssh_port_kept() {
+  local p found=0
+  KEEP_TCP_PORTS=${KEEP_TCP_PORTS// /}
+
+  # 1) the port of the CURRENT ssh session (4th field of SSH_CONNECTION)
+  if [[ -n "${SSH_CONNECTION:-}" ]]; then
+    p=$(awk '{print $4}' <<< "$SSH_CONNECTION")
+    add_keep_port "$p" && found=1
+  fi
+
+  # 2) sudo usually strips SSH_CONNECTION -> ask sshd what it listens on
+  if [[ $found -eq 0 ]] && command -v sshd >/dev/null 2>&1; then
+    while read -r p; do
+      add_keep_port "$p" && found=1
+    done < <(sshd -T 2>/dev/null | awk '$1=="port"{print $2}')
+  fi
+
+  # 3) last resort: listening sockets owned by sshd
+  if [[ $found -eq 0 ]] && command -v ss >/dev/null 2>&1; then
+    while read -r p; do
+      add_keep_port "$p" && found=1
+    done < <(ss -H -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}' | sort -un)
+  fi
+
+  if [[ $found -eq 0 ]]; then
+    warn "Could not detect the SSH port automatically. Make sure it is in: ${KEEP_TCP_PORTS}"
+  fi
+  info "TCP ports kept on Iran server: ${KEEP_TCP_PORTS}"
+}
+
+# ---------- install ----------
+detect_os() {
+  . /etc/os-release 2>/dev/null || true
+  OS_ID="${ID:-unknown}"; OS_LIKE="${ID_LIKE:-}"; OS_CODENAME="${VERSION_CODENAME:-}"
+}
+
+install_tools() {
+  detect_os
+  info "Installing prerequisites..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq curl wget git iptables iproute2 openresolv \
+      software-properties-common ca-certificates build-essential \
+      "linux-headers-$(uname -r)" >/dev/null 2>&1 || \
+  apt-get install -y -qq curl wget git iptables iproute2 \
+      software-properties-common ca-certificates build-essential >/dev/null 2>&1
+
+  if [[ "$OS_ID" == "ubuntu" ]]; then
+    add-apt-repository -y ppa:amnezia/ppa >/dev/null 2>&1 || true
+    apt-get update -qq
+    apt-get install -y -qq amneziawg amneziawg-tools >/dev/null 2>&1 || true
+  fi
+
+  if ! command -v awg >/dev/null 2>&1; then
+    warn "Package not available; building amneziawg-tools from source..."
+    rm -rf /tmp/awg-tools
+    git clone -q --depth 1 https://github.com/amnezia-vpn/amneziawg-tools /tmp/awg-tools \
+      || die "Cannot fetch amneziawg-tools."
+    make -s -C /tmp/awg-tools/src -j"$(nproc)" >/dev/null \
+      && make -s -C /tmp/awg-tools/src install >/dev/null \
+      || die "Build of amneziawg-tools failed."
+  fi
+  command -v awg >/dev/null 2>&1 || die "'awg' still not found."
+  ok "amneziawg-tools ready ($(command -v awg))."
+}
+
+kernel_ok() {
+  modprobe amneziawg >/dev/null 2>&1
+  ip link add dev awgtest type amneziawg >/dev/null 2>&1 || return 1
+  ip link del awgtest >/dev/null 2>&1
+  return 0
+}
+
+install_userspace() {
+  command -v amneziawg-go >/dev/null 2>&1 && { ok "amneziawg-go already installed."; return 0; }
+  warn "Kernel module unavailable (LXC/OpenVZ detected). Installing amneziawg-go..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get install -y -qq golang-go >/dev/null 2>&1 || apt-get install -y -qq golang >/dev/null 2>&1
+  command -v go >/dev/null 2>&1 || die "Go toolchain not available."
+  rm -rf /tmp/awg-go
+  git clone -q --depth 1 https://github.com/amnezia-vpn/amneziawg-go /tmp/awg-go \
+    || die "Cannot fetch amneziawg-go."
+  ( cd /tmp/awg-go && go build -o /usr/local/bin/amneziawg-go . ) >/dev/null 2>&1 \
+    || die "Build of amneziawg-go failed."
+  chmod +x /usr/local/bin/amneziawg-go
+  [[ -e /dev/net/tun ]] || { mkdir -p /dev/net; mknod /dev/net/tun c 10 200 2>/dev/null; chmod 600 /dev/net/tun; }
+  ok "amneziawg-go installed."
+}
+
+# Does the INSTALLED awg (tool + kernel module / userspace daemon) accept S3/S4 ?
+probe_s34() {
+  local dev="awgprobe" keyfile rc=1
+  ip link del "$dev" >/dev/null 2>&1 || true
+
+  if [[ $USERSPACE -eq 0 ]]; then
+    ip link add dev "$dev" type amneziawg >/dev/null 2>&1 || return 1
+  else
+    amneziawg-go "$dev" >/dev/null 2>&1 || return 1
+    sleep 1
+  fi
+
+  keyfile=$(mktemp)
+  awg genkey > "$keyfile"
+  if awg set "$dev" private-key "$keyfile" s3 11 s4 13 >/dev/null 2>&1 \
+     && awg showconf "$dev" 2>/dev/null | grep -Eq '^S3 *= *11$' \
+     && awg showconf "$dev" 2>/dev/null | grep -Eq '^S4 *= *13$'; then
+    rc=0
+  fi
+  rm -f "$keyfile"
+
+  ip link del "$dev" >/dev/null 2>&1 || true
+  pkill -f "amneziawg-go ${dev}" >/dev/null 2>&1 || true
+  return $rc
+}
+
+setup_backend() {
+  if kernel_ok; then
+    ok "Kernel module 'amneziawg' works."
+    echo "amneziawg" > /etc/modules-load.d/amneziawg.conf
+    USERSPACE=0
+  else
+    install_userspace
+    USERSPACE=1
+  fi
+  mkdir -p /etc/default
+  if [[ $USERSPACE -eq 1 ]]; then
+    cat > /etc/default/amneziawg <<'EOF'
+WG_QUICK_USERSPACE_IMPLEMENTATION=amneziawg-go
+AWG_QUICK_USERSPACE_IMPLEMENTATION=amneziawg-go
+WG_SUDO=1
+EOF
+  else
+    : > /etc/default/amneziawg
+  fi
+
+  if probe_s34; then
+    USE_S34=1
+    ok "Installed AmneziaWG supports S3/S4 (v2.0 padding)."
+  else
+    USE_S34=0
+    warn "Installed AmneziaWG does NOT support S3/S4 -> they will be disabled."
+  fi
+}
+
+# ---------- obfuscation profile ----------
+gen_profile() {
+  JC=$(rnd 3 8)
+  JMIN=$(rnd 40 90)
+  JMAX=$(rnd $((JMIN + 60)) 1000)
+
+  S1=$(rnd 20 140)
+  S2=$(rnd 20 140)
+  while [[ $((S1 + 56)) -eq $S2 ]]; do S2=$(rnd 20 140); done
+
+  if [[ $USE_S34 -eq 1 ]]; then
+    S3=$(rnd 10 60)
+    S4=$(rnd 10 30)
+  else
+    S3=0; S4=0
+  fi
+
+  H1=$(rnd 100000 2147483000); H2=$(rnd 100000 2147483000)
+  H3=$(rnd 100000 2147483000); H4=$(rnd 100000 2147483000)
+  while [[ "$H2" == "$H1" ]]; do H2=$(rnd 100000 2147483000); done
+  while [[ "$H3" == "$H1" || "$H3" == "$H2" ]]; do H3=$(rnd 100000 2147483000); done
+  while [[ "$H4" == "$H1" || "$H4" == "$H2" || "$H4" == "$H3" ]]; do H4=$(rnd 100000 2147483000); done
+}
+
+# v4.4 layout: new fields are always APPENDED so old fields never shift.
+encode_token() {
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+    "$TOKEN_VER" "$FOREIGN_IP" "$AWG_PORT" "$FR_PUB" "$PSK" \
+    "$JC" "$JMIN" "$JMAX" "$S1" "$S2" "$H1" "$H2" "$H3" "$H4" \
+    "$S3" "$S4" "$MTU" "${PORTS:-}" "${IDX:-0}" "${ROT_OFFSET:-0}" \
+    | base64 -w0
+}
+
+decode_token() {
+  local raw; raw=$(echo "$1" | tr -d ' \n\r' | base64 -d 2>/dev/null) || die "Invalid token."
+  local V="" TOKEN_MTU=""
+  FOREIGN_IP=""; AWG_PORT=""; FR_PUB=""; PSK=""; PORTS=""; TOKEN_IDX=0; ROT_OFFSET=0
+  JC=""; JMIN=""; JMAX=""; S1=""; S2=""; S3=0; S4=0; H1=""; H2=""; H3=""; H4=""
+  IFS='|' read -r V _ <<< "$raw"
+
+  case "$V" in
+    v4.5)  # ...|S3|S4|MTU|PORTS|IDX|ROT_OFFSET
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU PORTS TOKEN_IDX ROT_OFFSET <<< "$raw" ;;
+    v4.4)  # ...|S1|S2|H1..H4|S3|S4|MTU|PORTS
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU PORTS <<< "$raw" ;;
+    v4.3)  # ...|S1|S2|H1..H4|S3|S4|MTU   (no rotation)
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU <<< "$raw" ;;
+    v4.2)  # old layout: S3/S4 sit between S2 and H1
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 S3 S4 H1 H2 H3 H4 <<< "$raw" ;;
+    v4)    # oldest layout: no S3/S4 at all
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 <<< "$raw"
+      S3=0; S4=0 ;;
+    *) die "Token version mismatch (got '${V}')." ;;
+  esac
+
+  [[ -n "$FR_PUB" && -n "$AWG_PORT" && -n "$FOREIGN_IP" && -n "$PSK" ]] || die "Token is incomplete."
+  local v pp
+  for v in AWG_PORT JC JMIN JMAX S1 S2 S3 S4 H1 H2 H3 H4 TOKEN_IDX ROT_OFFSET; do
+    is_num "${!v}" || die "Token field ${v} is invalid (${!v:-empty})."
+  done
+  (( TOKEN_IDX <= 255 )) || die "Token tunnel number is invalid."
+  if [[ -n "$PORTS" ]]; then
+    for pp in ${PORTS//,/ }; do
+      is_num "$pp" && (( pp >= 1 && pp <= 65535 )) || die "Token port pool is invalid."
+    done
+  fi
+
+  # MTU: only v4.3+ tokens carry it; otherwise ask later
+  if [[ -n "$TOKEN_MTU" ]] && valid_mtu "$TOKEN_MTU"; then
+    MTU="$TOKEN_MTU"; MTU_FROM_TOKEN=1
+  else
+    MTU=""; MTU_FROM_TOKEN=0
+  fi
+}
+
+# ---------- config writers ----------
+common_iface_block() {
+  cat <<EOF
+[Interface]
+PrivateKey = ${PRIV}
+Address = ${SELF_ADDR}/${CIDR}
+ListenPort = ${AWG_PORT}
+MTU = ${MTU}
+Jc = ${JC}
+Jmin = ${JMIN}
+Jmax = ${JMAX}
+S1 = ${S1}
+S2 = ${S2}
+EOF
+  # S3/S4 only when supported by this install AND enabled by the token
+  if [[ $USE_S34 -eq 1 && ${S3:-0} -gt 0 && ${S4:-0} -gt 0 ]]; then
+    echo "S3 = ${S3}"
+    echo "S4 = ${S4}"
+  fi
+  cat <<EOF
+H1 = ${H1}
+H2 = ${H2}
+H3 = ${H3}
+H4 = ${H4}
+EOF
+}
+
+# nat-table rules that follow the pool RETURN rule inside the DNAT chain:
+#   1) keep-TCP RETURN   2) DNAT of TCP+UDP (all or selective)
+# Used by write_iran_cfg (as PostUp lines) AND by edit_forwarding (live apply).
+iran_rule_specs() {
+  local C="$DNAT_CHAIN"
+  echo "-A ${C} -p tcp -m multiport --dports ${KEEP_TCP_PORTS} -j RETURN"
+  if [[ "$FWD_MODE" == "selective" ]]; then
+    echo "-A ${C} -p tcp -m multiport --dports ${FWD_PORTS} -j DNAT --to-destination ${FR_ADDR}"
+    echo "-A ${C} -p udp -m multiport --dports ${FWD_PORTS} -j DNAT --to-destination ${FR_ADDR}"
+  else
+    echo "-A ${C} -p tcp -j DNAT --to-destination ${FR_ADDR}"
+    echo "-A ${C} -p udp -j DNAT --to-destination ${FR_ADDR}"
+  fi
+}
+
+write_iran_cfg() {
+  local NIC=$1 C="$DNAT_CHAIN" fw
+  mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"
+  fw=$(iran_rule_specs | sed 's/^/PostUp = iptables -t nat /')
+  { common_iface_block
+    cat <<EOF
+PostUp = sysctl -qw net.ipv4.ip_forward=1
+PostUp = iptables -t nat -N ${C} 2>/dev/null || true
+PostUp = iptables -t nat -F ${C}
+PostUp = iptables -t nat -C PREROUTING -i ${NIC} -j ${C} 2>/dev/null || iptables -t nat -I PREROUTING 1 -i ${NIC} -j ${C}
+PostUp = iptables -t nat -A ${C} -p udp -m multiport --dports ${PORTS:-$AWG_PORT} -j RETURN
+${fw}
+PostUp = iptables -t nat -C POSTROUTING -o %i -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o %i -j MASQUERADE
+PostUp = iptables -C FORWARD -i ${NIC} -o %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i ${NIC} -o %i -j ACCEPT
+PostUp = iptables -C FORWARD -i %i -o ${NIC} -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -o ${NIC} -j ACCEPT
+PostUp = iptables -t mangle -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = iptables -t nat -D PREROUTING -i ${NIC} -j ${C} 2>/dev/null || true
+PostDown = iptables -t nat -F ${C} 2>/dev/null || true
+PostDown = iptables -t nat -X ${C} 2>/dev/null || true
+PostDown = iptables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null || true
+PostDown = iptables -D FORWARD -i ${NIC} -o %i -j ACCEPT 2>/dev/null || true
+PostDown = iptables -D FORWARD -i %i -o ${NIC} -j ACCEPT 2>/dev/null || true
+PostDown = iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+
+[Peer]
+PublicKey = ${FR_PUB}
+PresharedKey = ${PSK}
+AllowedIPs = ${FR_ADDR}/32
+Endpoint = ${FOREIGN_IP}:${AWG_PORT}
+PersistentKeepalive = 25
+EOF
+  } > "$CFG"
+  chmod 600 "$CFG"
+}
+
+write_foreign_cfg() {
+  local NIC=$1
+  mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"
+  { common_iface_block
+    cat <<EOF
+PostUp = sysctl -qw net.ipv4.ip_forward=1
+PostUp = iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -j ACCEPT
+PostUp = iptables -C FORWARD -o %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o %i -j ACCEPT
+PostUp = iptables -t nat -C POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE
+PostUp = iptables -t mangle -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null || true
+PostDown = iptables -D FORWARD -o %i -j ACCEPT 2>/dev/null || true
+PostDown = iptables -t nat -D POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE 2>/dev/null || true
+PostDown = iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+EOF
+    if [[ -n "${IR_PUB:-}" ]]; then
+      cat <<EOF
+
+[Peer]
+PublicKey = ${IR_PUB}
+PresharedKey = ${PSK}
+AllowedIPs = ${IR_ADDR}/32
+PersistentKeepalive = 25
+EOF
+    fi
+  } > "$CFG"
+  chmod 600 "$CFG"
+}
+
+have_systemd_unit() {
+  [[ -d /run/systemd/system ]] || return 1
+  [[ -f /usr/lib/systemd/system/awg-quick@.service || -f /lib/systemd/system/awg-quick@.service ]]
+}
+
+# Idempotent: safe to call for first start AND for a full restart.
+# When systemd is available the interface is ALWAYS owned by the unit, so
+# `systemctl restart` (watchdog) and `systemctl is-active` (diagnostics) stay truthful.
+bring_up() {
+  set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
+
+  if have_systemd_unit; then
+    mkdir -p "/etc/systemd/system/awg-quick@${IFACE}.service.d"
+    cat > "/etc/systemd/system/awg-quick@${IFACE}.service.d/override.conf" <<'EOF'
+[Service]
+EnvironmentFile=-/etc/default/amneziawg
+Restart=on-failure
+RestartSec=5
+EOF
+    systemctl daemon-reload
+    # clear any leftover (unit state or an interface created outside systemd)
+    systemctl stop "awg-quick@${IFACE}" >/dev/null 2>&1 || true
+    awg-quick down "$IFACE" >/dev/null 2>&1 || true
+    ip link del "$IFACE" >/dev/null 2>&1 || true
+
+    systemctl enable "awg-quick@${IFACE}" >/dev/null 2>&1 && ok "Enabled on boot."
+    if systemctl restart "awg-quick@${IFACE}" && ip link show "$IFACE" >/dev/null 2>&1; then
+      ok "Interface ${IFACE} is up (managed by systemd)."
+      return 0
+    fi
+
+    warn "systemd failed to start awg-quick@${IFACE}:"
+    journalctl -u "awg-quick@${IFACE}" -n 8 --no-pager 2>/dev/null || true
+    warn "Falling back to a direct start (diagnostics will show systemd as inactive)."
+    systemctl stop "awg-quick@${IFACE}" >/dev/null 2>&1 || true
+  fi
+
+  # no systemd (or unit failed): direct start
+  awg-quick down "$IFACE" >/dev/null 2>&1 || true
+  ip link del "$IFACE" >/dev/null 2>&1 || true
+  awg-quick up "$IFACE" || die "awg-quick failed to start ${IFACE}."
+  ok "Interface ${IFACE} is up."
+}
+
+# NAT servers keep one conntrack entry per flow; the default table is small and
+# silently drops packets when full. Scaled by RAM, never lowers an existing value.
+conntrack_tuning() {
+  modprobe nf_conntrack >/dev/null 2>&1 || true
+  if [[ ! -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+    warn "nf_conntrack not available here - skipping conntrack tuning."
+    return 0
+  fi
+  local kb max cur hs
+  kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+  if   (( kb < 1048576 )); then max=131072
+  elif (( kb < 2097152 )); then max=262144
+  elif (( kb < 4194304 )); then max=524288
+  else max=1048576; fi
+  cur=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 0)
+  (( cur > max )) && max=$cur
+  hs=$((max / 4))
+
+  # load the module before systemd-sysctl runs at boot, otherwise the keys don't exist yet
+  echo "nf_conntrack" > /etc/modules-load.d/nf_conntrack.conf
+  echo "options nf_conntrack hashsize=${hs}" > /etc/modprobe.d/awg-nf_conntrack.conf
+  cat > /etc/sysctl.d/99-awg-conntrack.conf <<EOF
+net.netfilter.nf_conntrack_max=${max}
+net.netfilter.nf_conntrack_tcp_timeout_established=86400
+EOF
+  [[ -w /sys/module/nf_conntrack/parameters/hashsize ]] && echo "$hs" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null
+  if sysctl -q -p /etc/sysctl.d/99-awg-conntrack.conf >/dev/null 2>&1; then
+    ok "conntrack table: max=${max}, established timeout 24h."
+  else
+    warn "Could not apply conntrack settings (container? the host controls them)."
+  fi
+}
+
+sysctl_tuning() {
+  cat > /etc/sysctl.d/99-awg.conf <<'EOF'
+net.ipv4.ip_forward=1
+net.ipv4.conf.all.rp_filter=2
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_mtu_probing=1
+# UDP buffers (prevents packet loss under high load)
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.core.rmem_default=262144
+net.core.wmem_default=262144
+net.core.netdev_max_backlog=5000
+EOF
+  sysctl -q --system >/dev/null 2>&1 || true
+  conntrack_tuning
+}
+
+# ---------- RPS tuning (foreign) ----------
+# Spreads receive-side packet processing (softirq) of the main NIC across ALL
+# CPU cores so one core cannot saturate under heavy UDP load. Persistent via a
+# oneshot systemd unit (or @reboot cron). The boot script re-detects the NIC.
+cpu_mask() { # N cpus -> hex mask in /sys format (comma-separated 32-bit words)
+  local n=$1 rem full out="" i
+  rem=$(( n % 32 )); full=$(( n / 32 ))
+  (( rem > 0 )) && out=$(printf '%x' $(( (1 << rem) - 1 )))
+  for (( i = 0; i < full; i++ )); do out="${out:+${out},}ffffffff"; done
+  echo "$out"
+}
+
+rps_status() {
+  local nic m
+  nic=$(main_iface)
+  m=$(cat "/sys/class/net/${nic}/queues/rx-0/rps_cpus" 2>/dev/null || true)
+  if [[ -z "$m" ]]; then echo "n/a"
+  elif [[ -z "${m//[0,]/}" ]]; then echo "off (${m})"
+  else echo "on (${m})"; fi
+}
+
+install_rps() {
+  local cpus; cpus=$(nproc --all 2>/dev/null || nproc)
+  if (( cpus < 2 )); then
+    warn "Only one CPU core - RPS is pointless here, skipping."
+    return 0
+  fi
+  {
+    echo '#!/usr/bin/env bash'
+    declare -f main_iface cpu_mask
+    cat <<'EOF'
+# awg-rps.sh [--off]  : spread RX packet processing of the main NIC over all CPUs
+nic=$(main_iface)
+[[ -n "$nic" && -d "/sys/class/net/${nic}/queues" ]] || { echo "RPS: main NIC not found"; exit 1; }
+cpus=$(nproc --all 2>/dev/null || nproc)
+flow=32768
+if [[ "${1:-}" == "--off" ]]; then mask=0; entries=0; per=0; else mask=$(cpu_mask "$cpus"); entries=$flow; fi
+queues=(/sys/class/net/"${nic}"/queues/rx-*)
+nq=${#queues[@]}
+[[ "${1:-}" == "--off" ]] || per=$(( flow / nq ))
+sysctl -qw net.core.rps_sock_flow_entries="$entries" 2>/dev/null
+done_q=0
+for q in "${queues[@]}"; do
+  [[ -w "$q/rps_cpus" ]] || continue
+  echo "$mask" > "$q/rps_cpus" 2>/dev/null && done_q=$((done_q + 1))
+  [[ -w "$q/rps_flow_cnt" ]] && echo "$per" > "$q/rps_flow_cnt" 2>/dev/null
+done
+echo "RPS ${nic}: cpus=${cpus} mask=${mask} queues_set=${done_q}/${nq}"
+(( done_q > 0 ))
+EOF
+  } > "$RPS_BIN"
+  chmod 755 "$RPS_BIN"
+
+  if [[ -d /run/systemd/system ]]; then
+    cat > "$RPS_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG RPS tuning (spread RX load over all CPUs)
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${RPS_BIN}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    rm -f "$RPS_CRON"
+    systemctl daemon-reload
+    systemctl enable awg-rps.service >/dev/null 2>&1 || true
+  else
+    echo "@reboot root ${RPS_BIN}" > "$RPS_CRON"
+    chmod 644 "$RPS_CRON"
+  fi
+
+  if "$RPS_BIN"; then
+    ok "RPS enabled on the main NIC (persistent across reboots)."
+  else
+    warn "RPS could not be applied (container / virtual NIC where /sys is read-only?). Nothing was changed."
+  fi
+}
+
+remove_rps() {
+  [[ -e "$RPS_BIN" || -e "$RPS_UNIT" || -e "$RPS_CRON" ]] || return 0
+  [[ -x "$RPS_BIN" ]] && "$RPS_BIN" --off >/dev/null 2>&1
+  systemctl disable awg-rps.service >/dev/null 2>&1 || true
+  rm -f "$RPS_UNIT" "$RPS_CRON" "$RPS_BIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+rps_menu() {
+  local a
+  echo "RPS status (main NIC, rx-0): $(rps_status)"
+  read -rp "[e]nable / [d]isable / Enter to cancel: " a
+  case "${a,,}" in
+    e*) install_rps ;;
+    d*) remove_rps; ok "RPS disabled." ;;
+    *)  info "No change." ;;
+  esac
+}
+
+# ---------- UFW (foreign) ----------
+# Opens the single port, or ALL pool ports when rotation is enabled.
+ufw_open() {
+  UFW_PORTS=""
+  command -v ufw >/dev/null 2>&1 || return 0
+  ufw status 2>/dev/null | grep -q '^Status: active' || return 0
+  local list=${PORTS:-$AWG_PORT} p
+  for p in ${list//,/ }; do
+    if ufw allow "${p}/udp" >/dev/null 2>&1; then
+      UFW_PORTS="${UFW_PORTS:+${UFW_PORTS},}${p}"
+    else
+      warn "UFW: adding ${p}/udp failed. Run: ufw allow ${p}/udp"
+    fi
+  done
+  [[ -n "$UFW_PORTS" ]] && ok "UFW is active: allowed UDP ${UFW_PORTS}."
+}
+
+# ---------- watchdog (Iran) ----------
+other_tunnels() { # true if another tunnel is configured besides $IFACE
+  local f n=0
+  for f in "${CFG_DIR}"/*.meta; do
+    [[ -e "$f" && "$f" != "$META" ]] && n=$((n + 1))
+  done
+  (( n > 0 ))
+}
+
+install_watchdog() {
+  {
+    echo '#!/usr/bin/env bash'
+    cat <<'EOF'
+IFACE="${1:?usage: awg-watchdog.sh IFACE [--once]}"; shift
+META="/etc/amnezia/amneziawg/${IFACE}.meta"
+TARGET=$(sed -n 's/^PEER_ADDR=//p' "$META" 2>/dev/null | head -n1)
+[[ -n "$TARGET" ]] || exit 1
+LOCK="/run/awg-rotate-${IFACE}.lock"
+LAST="/run/awg-rotate-${IFACE}.last"
+EOF
+    cat <<'EOF'
+# Pings the foreign side through the tunnel; restarts the interface after
+# 3 consecutive failures.  Modes:  (default) loop forever | --once (cron)
+# Failures are ignored while a port rotation is running / just finished.
+MAX_FAILS=3
+INTERVAL=20
+COOLDOWN=30
+GRACE=180
+
+check() { ping -c1 -W3 -I "$IFACE" "$TARGET" >/dev/null 2>&1; }
+
+in_rotation() {
+  if [[ -e "$LOCK" ]] && ! flock -n "$LOCK" true 2>/dev/null; then return 0; fi
+  local last=0
+  [[ -f "$LAST" ]] && last=$(cat "$LAST" 2>/dev/null || echo 0)
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  (( $(date +%s) - last < GRACE ))
+}
+
+restart_tunnel() {
+  (
+    flock -w 120 9 || exit 1
+    logger -t awg-watchdog "${IFACE}: tunnel to ${TARGET} is down -> restarting"
+    set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
+    if systemctl is-enabled --quiet "awg-quick@${IFACE}" 2>/dev/null; then
+      systemctl restart "awg-quick@${IFACE}"
+    else
+      awg-quick down "$IFACE" >/dev/null 2>&1 || true
+      ip link del "$IFACE" >/dev/null 2>&1 || true
+      awg-quick up "$IFACE" 9>&-   # daemon (amneziawg-go) must not inherit the lock FD
+    fi
+  ) 9>"$LOCK"
+}
+
+if [[ "${1:-}" == "--once" ]]; then
+  in_rotation && exit 0
+  for _ in $(seq 1 "$MAX_FAILS"); do
+    check && exit 0
+    sleep 5
+  done
+  restart_tunnel
+  exit 0
+fi
+
+fails=0
+while true; do
+  if in_rotation; then
+    fails=0
+  elif check; then
+    fails=0
+  else
+    fails=$((fails + 1))
+    if (( fails >= MAX_FAILS )); then
+      restart_tunnel
+      fails=0
+      sleep "$COOLDOWN"
+    fi
+  fi
+  sleep "$INTERVAL"
+done
+EOF
+  } > "$WATCHDOG_BIN"
+  chmod 755 "$WATCHDOG_BIN"
+
+  if [[ -d /run/systemd/system ]]; then
+    cat > "$WATCHDOG_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG tunnel watchdog (%i)
+After=network-online.target awg-quick@%i.service
+
+[Service]
+ExecStart=${WATCHDOG_BIN} %i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    rm -f "$WATCHDOG_CRON"
+    systemctl daemon-reload
+    systemctl enable --now "awg-watchdog@${IFACE}" >/dev/null 2>&1 && ok "Watchdog enabled for ${IFACE} (3 failed pings -> restart)."
+  else
+    echo "*/2 * * * * root ${WATCHDOG_BIN} ${IFACE} --once" > "$WATCHDOG_CRON"
+    chmod 644 "$WATCHDOG_CRON"
+    ok "Watchdog installed via cron (every 2 min)."
+  fi
+}
+
+remove_watchdog() {
+  systemctl disable --now "awg-watchdog@${IFACE}" >/dev/null 2>&1 || true
+  rm -f "$WATCHDOG_CRON"
+  other_tunnels || rm -f "$WATCHDOG_UNIT" "$WATCHDOG_BIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+# ---------- rotation service (both servers) ----------
+install_rotation() {
+  [[ -n "${PORTS:-}" ]] || return 0
+  {
+    echo '#!/usr/bin/env bash'
+    cat <<'EOF'
+IFACE="${1:?usage: awg-rotate.sh IFACE [--once|--print]}"; shift
+CFG="/etc/amnezia/amneziawg/${IFACE}.conf"
+META="/etc/amnezia/amneziawg/${IFACE}.meta"
+LOCK="/run/awg-rotate-${IFACE}.lock"
+LAST="/run/awg-rotate-${IFACE}.last"
+EOF
+    declare -f rot_port
+    cat <<'EOF'
+# Idempotent: computes today's port, and if the config differs, rewrites it and
+# restarts the tunnel. Safe against missed runs, reboots and downtime.
+# Modes: (default) loop every 20s | --once (cron / emergency) | --print
+
+meta_get() { sed -n "s/^$1=//p" "$META" 2>/dev/null | head -n1; }
+load_meta() {
+  PORTS=$(meta_get PORTS); PSK=$(meta_get PSK); ROLE=$(meta_get ROLE)
+  ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
+}
+load_meta
+cur_port() { awk -F' *= *' '/^ListenPort/{print $2; exit}' "$CFG" 2>/dev/null; }
+
+if [[ "${1:-}" == "--print" ]]; then
+  now=$(date -u +%s)
+  left=$(( 86400 - ( (now - 9000) % 86400 ) ))
+  printf 'Pool           : %s\n' "$PORTS"
+  printf 'Emergency shift: %s\n' "$ROT_OFFSET"
+  printf 'Port today     : %s\n' "$(rot_port 0)"
+  printf 'Port tomorrow  : %s\n' "$(rot_port 1)"
+  printf 'Configured port: %s\n' "$(cur_port)"
+  printf 'Next change    : in %dh %02dm (06:00 Iran time)\n' $((left / 3600)) $(( (left % 3600) / 60 ))
+  exit 0
+fi
+
+rotate_once() {
+  load_meta   # re-read: ROT_OFFSET can change at runtime (emergency switch)
+  [[ -n "$PORTS" && -n "$PSK" && -f "$CFG" ]] || return 0
+  local new cur
+  new=$(rot_port 0)
+  [[ "$new" =~ ^[0-9]+$ ]] || return 0
+  cur=$(cur_port)
+  # done only if the port matches AND the tunnel is really up
+  # (a failed restart must be retried on the next loop)
+  [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1 && return 0
+
+  exec 9>"$LOCK"
+  flock -w 120 9 || { exec 9>&-; return 1; }
+  # re-check under the lock: the watchdog/another run may have fixed it meanwhile
+  load_meta; new=$(rot_port 0); cur=$(cur_port)
+  if [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1; then
+    exec 9>&-; return 0
+  fi
+  if [[ "$new" == "$cur" ]]; then
+    logger -t awg-rotate "${IFACE}: down on port ${new} -> bringing it up"
+  else
+    logger -t awg-rotate "${IFACE}: port ${cur} -> ${new}"
+  fi
+
+  sed -i -E "s/^ListenPort = .*/ListenPort = ${new}/" "$CFG"
+  if [[ "$ROLE" == "iran" ]]; then
+    sed -i -E "s/^(Endpoint = .*):[0-9]+$/\1:${new}/" "$CFG"
+  fi
+  sed -i -E "s/^PORT=.*/PORT=${new}/" "$META"
+  date +%s > "$LAST"
+
+  set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
+  if systemctl is-enabled --quiet "awg-quick@${IFACE}" 2>/dev/null; then
+    systemctl restart "awg-quick@${IFACE}"
+  else
+    awg-quick down "$IFACE" >/dev/null 2>&1 || true
+    ip link del "$IFACE" >/dev/null 2>&1 || true
+    awg-quick up "$IFACE" 9>&-   # daemon (amneziawg-go) must not inherit the lock FD
+  fi
+  ip link show "$IFACE" >/dev/null 2>&1 \
+    && logger -t awg-rotate "${IFACE}: tunnel restarted on port ${new}" \
+    || logger -t awg-rotate "${IFACE}: ERROR - did not come up on port ${new}"
+  exec 9>&-
+}
+
+if [[ "${1:-}" == "--once" ]]; then
+  rotate_once
+  exit 0
+fi
+
+while true; do
+  rotate_once
+  sleep 20
+done
+EOF
+  } > "$ROTATE_BIN"
+  chmod 755 "$ROTATE_BIN"
+
+  if [[ -d /run/systemd/system ]]; then
+    cat > "$ROTATE_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG daily port rotation (%i, 06:00 Iran time)
+After=network-online.target awg-quick@%i.service
+
+[Service]
+ExecStart=${ROTATE_BIN} %i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    rm -f "$ROTATE_CRON"
+    systemctl daemon-reload
+    systemctl enable --now "awg-rotate@${IFACE}" >/dev/null 2>&1 && ok "Port rotation enabled for ${IFACE} (switch at 06:00 Iran time)."
+  else
+    echo "* * * * * root ${ROTATE_BIN} ${IFACE} --once" > "$ROTATE_CRON"
+    chmod 644 "$ROTATE_CRON"
+    ok "Port rotation installed via cron (checked every minute)."
+  fi
+}
+
+remove_rotation() {
+  systemctl disable --now "awg-rotate@${IFACE}" >/dev/null 2>&1 || true
+  rm -f "$ROTATE_CRON" "$LOCK" "$LAST"
+  other_tunnels || rm -f "$ROTATE_UNIT" "$ROTATE_BIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+wait_handshake() {
+  info "Waiting for handshake (up to 25s)..."
+  for _ in $(seq 1 25); do
+    if awg show "$IFACE" latest-handshakes 2>/dev/null | awk '{if ($2+0 > 0) found=1} END{exit !found}'; then
+      ok "Handshake established."
+      return 0
+    fi
+    sleep 1
+  done
+  warn "No handshake yet. Check provider firewall for UDP port ${AWG_PORT}."
+  return 1
+}
+
+# ---------- diagnostics ----------
+meta_get() { sed -n "s/^$1=//p" "$META" 2>/dev/null | head -n1; }
+
+# service state helper: systemd template -> active/inactive, cron -> "cron"
+svc_state() {
+  if [[ -f "/etc/systemd/system/$1@.service" ]]; then
+    systemctl is-active "$1@${IFACE}" 2>/dev/null
+  elif [[ -f "/etc/cron.d/$1-${IFACE}" ]]; then
+    echo "cron"
+  else
+    echo "not installed"
+  fi
+}
+
+diagnostics() {
+  local role peer_ip mode
+  role=$(meta_get ROLE)
+  if [[ -z "$role" && -f "$CFG" ]]; then
+    grep -q "Address = ${IR_ADDR}" "$CFG" && role="iran" || role="foreign"
+  fi
+  [[ "$role" == "iran" ]] && peer_ip="$FR_ADDR" || peer_ip="$IR_ADDR"
+
+  echo "${BOLD}== Service ==${RESET}"
+  echo "Interface      : ${IFACE}  (subnet 10.0.${IDX}.0/30)"
+  echo "Label          : $(meta_get LABEL)"
+  echo "Role           : ${role:-unknown}"
+  [[ "$role" == "iran" ]] && echo "Forwarding     : $(meta_get FWD_MODE || true) $(meta_get FWD_PORTS)"
+  [[ "$role" == "iran" ]] && echo "Keep TCP ports : $(meta_get KEEP_TCP_PORTS)"
+  if pgrep -f "amneziawg-go ${IFACE}$" >/dev/null 2>&1; then
+    mode="Userspace (amneziawg-go)"
+  elif ip link show "$IFACE" >/dev/null 2>&1; then
+    mode="Kernel module"
+  else
+    mode="n/a (interface down)"
+  fi
+  echo "Mode           : ${mode}"
+  echo "Conntrack      : $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo ?) / $(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo ?)"
+  [[ "$role" == "foreign" ]] && echo "RPS (rx-0)     : $(rps_status)"
+  echo "systemd active : $(systemctl is-active "awg-quick@${IFACE}" 2>/dev/null || echo n/a)"
+  echo "systemd enabled: $(systemctl is-enabled "awg-quick@${IFACE}" 2>/dev/null || echo n/a)"
+  if [[ "$role" == "iran" ]]; then
+    echo "Watchdog       : $(svc_state awg-watchdog)"
+  fi
+  [[ -f "$CFG" ]] && echo "MTU / S3 / S4  : $(awk -F' = ' '/^MTU/{m=$2} /^S3/{s3=$2} /^S4/{s4=$2} END{print (m?m:"-")" / "(s3?s3:"off")" / "(s4?s4:"off")}' "$CFG")"
+
+  if [[ -n "$(meta_get PORTS)" ]]; then
+    echo
+    echo "${BOLD}== Port rotation ==${RESET}"
+    [[ -x "$ROTATE_BIN" ]] && "$ROTATE_BIN" "$IFACE" --print
+    echo "Rotation svc   : $(svc_state awg-rotate)"
+    echo "Clock NTP sync : $(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
+    echo "UTC now        : $(date -u '+%F %T')"
+  fi
+
+  echo
+  echo "${BOLD}== AmneziaWG ==${RESET}"
+  awg show "$IFACE" 2>/dev/null || echo "No device active."
+
+  echo
+  echo "${BOLD}== Ping ${peer_ip} ==${RESET}"
+  if ip link show "$IFACE" >/dev/null 2>&1; then
+    ping -c3 -W3 -I "$IFACE" "$peer_ip" 2>&1 | tail -n 4
+  else
+    echo "Interface ${IFACE} is not up."
+  fi
+
+  if [[ "$role" == "iran" ]]; then
+    echo
+    echo "${BOLD}== iptables nat ${DNAT_CHAIN} ==${RESET}"
+    iptables -t nat -L "$DNAT_CHAIN" -n -v --line-numbers 2>/dev/null || echo "Chain ${DNAT_CHAIN} not found."
+  fi
+}
+
+# ---------- multi-tunnel / feature helpers ----------
+list_ifaces() {
+  local f
+  for f in "${CFG_DIR}"/*.meta; do
+    [[ -e "$f" ]] && basename "$f" .meta
+  done
+}
+
+subnet_in_use() { grep -qs "^Address = 10\.0\.${1}\." "${CFG_DIR}"/*.conf 2>/dev/null; }
+
+pick_existing_iface() {
+  local -a l; local x pick
+  mapfile -t l < <(list_ifaces)
+  (( ${#l[@]} > 0 )) || die "No tunnel is configured on this server yet."
+  pick=${l[0]}
+  if (( ${#l[@]} > 1 )); then
+    echo "Configured tunnels:"
+    for x in "${l[@]}"; do
+      echo "  - ${x}  ($(sed -n 's/^ROLE=//p' "${CFG_DIR}/${x}.meta" | head -n1)) $(sed -n 's/^LABEL=//p' "${CFG_DIR}/${x}.meta" | head -n1)"
+    done
+    read -rp "Which interface? [${l[0]}]: " pick
+    pick=${pick:-${l[0]}}
+  fi
+  [[ " ${l[*]} " == *" ${pick} "* ]] || die "Unknown interface '${pick}'."
+  set_iface "$pick"
+  x=$(meta_get IDX); set_subnet "${x:-0}"
+}
+
+pick_new_iface() { # [preferred-name]
+  local def="${1:-}" n=0 in
+  if [[ -z "$def" || -e "${CFG_DIR}/${def}.conf" || -e "/sys/class/net/${def}" ]]; then
+    while [[ -e "${CFG_DIR}/awg${n}.conf" || -e "/sys/class/net/awg${n}" ]]; do n=$((n + 1)); done
+    def="awg${n}"
+  fi
+  read -rp "Interface name [${def}]: " in
+  in=${in:-$def}
+  [[ "$in" =~ ^awg[0-9]{1,3}$ ]] || die "Interface name must look like awg0, awg1, ..."
+  [[ ! -e "${CFG_DIR}/${in}.conf" && ! -e "/sys/class/net/${in}" ]] || die "'${in}' already exists."
+  set_iface "$in"
+}
+
+assign_subnet() { # IDX
+  is_num "$1" && (( $1 <= 255 )) || die "Invalid tunnel number '$1' (0-255)."
+  subnet_in_use "$1" && die "Subnet 10.0.$1.0/30 is already used by another tunnel here. On the foreign server use a different interface number (option 2)."
+  set_subnet "$1"
+}
+
+meta_set() { # KEY VALUE
+  if grep -q "^$1=" "$META" 2>/dev/null; then
+    sed -i -E "s|^$1=.*|$1=$2|" "$META"
+  else
+    echo "$1=$2" >> "$META"
+  fi
+}
+
+validate_port_list() { # "20000:30000,8443"
+  local list=${1// /} item w=0 a b
+  [[ -n "$list" ]] || return 1
+  for item in ${list//,/ }; do
+    if [[ "$item" =~ ^([0-9]+):([0-9]+)$ ]]; then
+      a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}
+      (( a >= 1 && b <= 65535 && a <= b )) || return 1
+      w=$((w + 2))
+    elif is_num "$item" && (( item >= 1 && item <= 65535 )); then
+      w=$((w + 1))
+    else
+      return 1
+    fi
+  done
+  (( w <= 15 ))   # iptables multiport limit (a range counts twice)
+}
+
+ask_forward_mode() {
+  echo "Forwarding mode on this Iran server:"
+  echo "  1 - forward ALL ports except the KEEP list   (default)"
+  echo "  2 - forward ONLY specific ports / ranges     (e.g. 20000:30000,8443)"
+  local fm; read -rp "Choice [1]: " fm
+  if [[ "${fm:-1}" == "2" ]]; then
+    read -rp "Ports/ranges to forward (TCP+UDP): " FWD_PORTS
+    FWD_PORTS=${FWD_PORTS// /}
+    validate_port_list "$FWD_PORTS" || die "Invalid list. Use ports/ranges like 20000:30000,8443 (max 15 entries, a range counts as 2)."
+    FWD_MODE="selective"
+  else
+    FWD_MODE="all"; FWD_PORTS=""
+    local f
+    for f in "${CFG_DIR}"/*.meta; do
+      [[ -e "$f" && "$f" != "$META" ]] && grep -q '^ROLE=iran' "$f" \
+        && warn "Another Iran tunnel exists: with 'forward ALL' this tunnel would shadow/be shadowed by it. Use selective forwarding for multi-tunnel."
+    done
+  fi
+}
+
+# Change FWD_MODE / FWD_PORTS / KEEP_TCP_PORTS of an existing Iran tunnel.
+# The config file is patched AND the iptables chain is replaced atomically
+# (iptables-restore --noflush), so the tunnel is NOT restarted.
+edit_forwarding() {
+  pick_existing_iface
+  [[ "$(meta_get ROLE)" == "iran" ]] || die "${IFACE} is not an Iran-side tunnel (forwarding exists only on the Iran server)."
+  [[ -f "$CFG" ]] || die "No config at ${CFG}."
+
+  local kp specs pool
+  KEEP_TCP_PORTS=$(meta_get KEEP_TCP_PORTS); KEEP_TCP_PORTS=${KEEP_TCP_PORTS:-22,80,443,10052}
+  FWD_MODE=$(meta_get FWD_MODE);             FWD_MODE=${FWD_MODE:-all}
+  FWD_PORTS=$(meta_get FWD_PORTS)
+
+  echo "${BOLD}Current settings of ${IFACE}:${RESET}"
+  echo "  Keep TCP ports : ${KEEP_TCP_PORTS}"
+  echo "  Forward mode   : ${FWD_MODE} ${FWD_PORTS}"
+  echo
+  read -rp "TCP ports to KEEP on this Iran server [${KEEP_TCP_PORTS}]: " kp
+  KEEP_TCP_PORTS=${kp:-$KEEP_TCP_PORTS}
+  ensure_ssh_port_kept
+  validate_port_list "$KEEP_TCP_PORTS" || die "Invalid KEEP_TCP_PORTS '${KEEP_TCP_PORTS}'. Use ports/ranges like 22,80,443,10000:10100 - max 15 entries (a range counts as 2; the detected SSH port is included)."
+  ask_forward_mode
+
+  specs=$(mktemp)
+  iran_rule_specs | sed 's/^/PostUp = iptables -t nat /' > "$specs"
+
+  # do not race with the rotation service while rewriting the config
+  exec 9>"$LOCK"
+  flock -w 60 9 || { rm -f "$specs"; die "A port rotation is in progress, try again in a minute."; }
+
+  awk -v C="$DNAT_CHAIN" -v NEWF="$specs" '
+    index($0, "-t nat -A " C " ") > 0 {
+      if ($0 ~ /-j DNAT/) next
+      if ($0 ~ /-p tcp/ && $0 ~ /-j RETURN/) next
+      if ($0 ~ /-p udp/ && $0 ~ /-j RETURN/) {
+        print
+        while ((getline l < NEWF) > 0) print l
+        close(NEWF)
+        next
+      }
+    }
+    { print }
+  ' "$CFG" > "${CFG}.new"
+
+  # sanity: the new file must still hold the DNAT rules, else keep the old one
+  if ! grep -q -- '-j DNAT' "${CFG}.new" || ! grep -q -- "--dports ${KEEP_TCP_PORTS} -j RETURN" "${CFG}.new"; then
+    rm -f "${CFG}.new" "$specs"; exec 9>&-
+    die "Could not patch ${CFG} safely (unexpected layout). Nothing was changed."
+  fi
+  mv "${CFG}.new" "$CFG"; chmod 600 "$CFG"
+  meta_set KEEP_TCP_PORTS "$KEEP_TCP_PORTS"
+  meta_set FWD_MODE "$FWD_MODE"
+  meta_set FWD_PORTS "$FWD_PORTS"
+  exec 9>&-
+  rm -f "$specs"
+  ok "Config and metadata updated."
+
+  # live apply (atomic chain replacement, no tunnel restart)
+  if iptables -t nat -L "$DNAT_CHAIN" -n >/dev/null 2>&1; then
+    pool=$(meta_get PORTS); pool=${pool:-$(meta_get PORT)}
+    if {
+         echo "*nat"
+         echo "-F ${DNAT_CHAIN}"
+         echo "-A ${DNAT_CHAIN} -p udp -m multiport --dports ${pool} -j RETURN"
+         iran_rule_specs
+         echo "COMMIT"
+       } | iptables-restore --noflush; then
+      ok "iptables rules applied live (tunnel not restarted)."
+    else
+      warn "Live apply failed. The config is updated; run: systemctl restart awg-quick@${IFACE}"
+    fi
+  else
+    warn "Chain ${DNAT_CHAIN} is not loaded (tunnel down?). New rules apply when ${IFACE} starts."
+  fi
+
+  echo
+  iptables -t nat -L "$DNAT_CHAIN" -n -v --line-numbers 2>/dev/null || true
+}
+
+# ---------- overview table (all tunnels) ----------
+meta_of() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n1; } # FILE KEY
+
+human_bytes() {
+  awk -v b="${1:-0}" 'BEGIN{
+    split("B KiB MiB GiB TiB", u, " "); i = 1
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    if (i == 1) printf "%d %s", b, u[i]; else printf "%.1f %s", b, u[i]
+  }'
+}
+
+fmt_age() { # seconds -> "12s ago", "3m05s ago", "2h10m ago", "1d03h ago"
+  local s=$1
+  if   (( s < 60 ));    then printf '%ds ago' "$s"
+  elif (( s < 3600 ));  then printf '%dm%02ds ago' $((s / 60)) $((s % 60))
+  elif (( s < 86400 )); then printf '%dh%02dm ago' $((s / 3600)) $(( (s % 3600) / 60 ))
+  else                       printf '%dd%02dh ago' $((s / 86400)) $(( (s % 86400) / 3600 ))
+  fi
+}
+
+overview() {
+  local -a l
+  local x m role idx label peer port st hs ts age rx tx traffic pg now
+  mapfile -t l < <(list_ifaces)
+  (( ${#l[@]} > 0 )) || die "No tunnel is configured on this server yet."
+  now=$(date +%s)
+
+  printf '%s%-8s %-14s %-8s %-12s %-6s %-6s %-14s %-22s %s%s\n' "$BOLD" \
+    IFACE LABEL ROLE SUBNET PORT STATE HANDSHAKE "RX / TX" PING "$RESET"
+  printf '%s\n' "----------------------------------------------------------------------------------------------------"
+
+  for x in "${l[@]}"; do
+    m="${CFG_DIR}/${x}.meta"
+    role=$(meta_of "$m" ROLE); idx=$(meta_of "$m" IDX); idx=${idx:-0}
+    label=$(meta_of "$m" LABEL); label=${label:--}
+    peer=$(meta_of "$m" PEER_ADDR)
+    port=$(awg show "$x" listen-port 2>/dev/null)
+    [[ -n "$port" ]] || port=$(awk -F' *= *' '/^ListenPort/{print $2; exit}' "${CFG_DIR}/${x}.conf" 2>/dev/null)
+    port=${port:--}
+
+    if ip link show "$x" >/dev/null 2>&1; then
+      printf -v st '%-6s' "up"; st="${GREEN}${st}${RESET}"
+
+      ts=$(awg show "$x" latest-handshakes 2>/dev/null | awk '{if ($2+0 > m) m=$2+0} END{print m+0}')
+      if (( ts > 0 )); then
+        age=$(( now - ts )); (( age < 0 )) && age=0
+        printf -v hs '%-14s' "$(fmt_age "$age")"
+        if (( age > 240 )); then hs="${YELLOW}${hs}${RESET}"; else hs="${GREEN}${hs}${RESET}"; fi
+      else
+        printf -v hs '%-14s' "never"; hs="${RED}${hs}${RESET}"
+      fi
+
+      rx=0; tx=0
+      read -r rx tx < <(awg show "$x" transfer 2>/dev/null | awk '{r+=$2; t+=$3} END{print r+0, t+0}')
+      printf -v traffic '%-22s' "$(human_bytes "${rx:-0}") / $(human_bytes "${tx:-0}")"
+
+      pg=""
+      [[ -n "$peer" ]] && pg=$(ping -c1 -W2 -I "$x" "$peer" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\) ms.*/\1 ms/p' | head -n1)
+      if [[ -n "$pg" ]]; then
+        printf -v pg '%-8s' "$pg"; pg="${GREEN}${pg}${RESET}"
+      else
+        printf -v pg '%-8s' "FAIL"; pg="${RED}${pg}${RESET}"
+      fi
+    else
+      printf -v st '%-6s' "down"; st="${RED}${st}${RESET}"
+      printf -v hs '%-14s' "-"
+      printf -v traffic '%-22s' "-"
+      pg="-"
+    fi
+
+    printf '%-8s %-14s %-8s %-12s %-6s %s %s %s %s\n' \
+      "$x" "$label" "${role:-?}" "10.0.${idx}.0/30" "$port" "$st" "$hs" "$traffic" "$pg"
+  done
+
+  echo
+  echo "${#l[@]} tunnel(s).  PING = 1 packet (timeout 2s) through the tunnel to the peer; handshake older than 4 min is yellow."
+}
+
+emergency_switch() {
+  [[ -n "$(meta_get PORTS)" ]] || die "Port rotation is not enabled on ${IFACE}."
+  [[ -x "$ROTATE_BIN" ]] || die "Rotation script missing (${ROTATE_BIN})."
+  PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
+  local cur in new before after
+  cur=$(meta_get ROT_OFFSET); cur=${cur:-0}
+  ROT_OFFSET=$cur; before=$(rot_port 0)
+  echo "Current emergency shift (ROT_OFFSET): ${cur}   (port now: ${before})"
+  echo "Run this on BOTH servers. Press Enter for +1 on the first server; on the"
+  echo "second server type the SAME final number the first one printed."
+  read -rp "New ROT_OFFSET [$((cur + 1))]: " in
+  new=${in:-$((cur + 1))}
+  is_num "$new" || die "ROT_OFFSET must be a number."
+  ROT_OFFSET=$new; after=$(rot_port 0)
+  meta_set ROT_OFFSET "$new"
+  info "Port ${before} -> ${after}; applying now..."
+  "$ROTATE_BIN" "$IFACE" --once
+  ok "ROT_OFFSET is now ${new} (port ${after}). On the OTHER server enter exactly: ${new}"
+}
+
+show_info() {
+  local role; role=$(meta_get ROLE)
+  if [[ "$role" == "foreign" ]]; then
+    decode_token "$(meta_get TOKEN)"
+    PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
+    ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
+    if [[ -n "$PORTS" ]]; then AWG_PORT=$(rot_port 0); else AWG_PORT=$(meta_get PORT); fi
+    MTU=${MTU:-$(meta_get MTU)}
+    echo "${YELLOW}${BOLD}Token for ${IFACE} (paste on the Iran server, option 1):${RESET}"
+    echo "${CYAN}$(encode_token)${RESET}"
+  elif [[ "$role" == "iran" ]]; then
+    echo "${YELLOW}${BOLD}Iran public key for ${IFACE} (paste on the foreign server, option 3):${RESET}"
+    echo "${CYAN}$(awk '/^PrivateKey/{print $3; exit}' "$CFG" | awg pubkey)${RESET}"
+  else
+    die "Unknown role in ${META}."
+  fi
+}
+
+# ---------- Iran peer + Quick-Add (foreign) ----------
+valid_wg_key() { [[ "${1:-}" =~ ^[A-Za-z0-9+/]{43}=$ ]]; }
+
+# Adds/replaces the Iran peer of the CURRENT tunnel ($IFACE, $IR_PUB must be set).
+# Zero-downtime (awg syncconf); falls back to a full restart. Used by option 3
+# and by Quick-Add.
+apply_iran_peer() {
+  local psk
+  psk=$(sed -n 's/^PSK=//p' "$META" 2>/dev/null | head -n1)
+  [[ -n "$psk" ]] || psk=$(awk '/^PresharedKey/{print $3; exit}' "$CFG")
+  [[ -n "$psk" ]] || die "Could not recover PresharedKey."
+
+  # do not race with the rotation service while rewriting the config
+  exec 9>"$LOCK"
+  flock -w 60 9 || die "A port rotation is in progress, try again in a minute."
+  awk '/^\[Peer\]/{exit} {print}' "$CFG" > "${CFG}.new"
+  cat >> "${CFG}.new" <<EOF
+
+[Peer]
+PublicKey = ${IR_PUB}
+PresharedKey = ${psk}
+AllowedIPs = ${IR_ADDR}/32
+PersistentKeepalive = 25
+EOF
+  mv "${CFG}.new" "$CFG"; chmod 600 "$CFG"
+  exec 9>&-
+
+  set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
+  if ip link show "$IFACE" >/dev/null 2>&1; then
+    # Zero-downtime: only the peer list is synced, the interface stays up.
+    if awg syncconf "$IFACE" <(awg-quick strip "$IFACE"); then
+      ok "Iran peer applied live (no interface restart)."
+    else
+      warn "syncconf failed; falling back to a full restart."
+      bring_up
+      ok "Iran peer added (interface restarted)."
+    fi
+  else
+    bring_up
+    ok "Interface was down; started with the new peer."
+  fi
+}
+
+find_foreign_src() { # first foreign-side tunnel (template for Quick-Add)
+  local x
+  for x in $(list_ifaces); do
+    if [[ "$(meta_of "${CFG_DIR}/${x}.meta" ROLE)" == "foreign" ]]; then echo "$x"; return 0; fi
+  done
+  return 1
+}
+
+next_free_idx() { # lowest tunnel number whose name AND subnet are free
+  local n
+  for (( n = 0; n <= 255; n++ )); do
+    [[ -e "${CFG_DIR}/awg${n}.conf" || -e "${CFG_DIR}/awg${n}.meta" || -e "/sys/class/net/awg${n}" ]] && continue
+    subnet_in_use "$n" && continue
+    echo "$n"; return 0
+  done
+  return 1
+}
+
+quick_add_iran() {
+  local src srcm srcconf n nic
+  command -v awg >/dev/null 2>&1 || die "AmneziaWG is not installed here. Run option 2 first."
+  src=$(find_foreign_src) || die "No foreign tunnel exists on this server yet. Run option 2 first."
+  srcm="${CFG_DIR}/${src}.meta"; srcconf="${CFG_DIR}/${src}.conf"
+  info "Quick-Add: inheriting settings from ${src}."
+
+  # --- inherited settings ---
+  FOREIGN_IP=$(meta_of "$srcm" TOKEN | base64 -d 2>/dev/null | cut -d'|' -f2)
+  [[ "$FOREIGN_IP" =~ ^[A-Za-z0-9.:-]+$ ]] || FOREIGN_IP=$(pub_ip)
+  if [[ -z "$FOREIGN_IP" ]]; then
+    read -rp "Could not detect the FOREIGN public IP. Enter it: " FOREIGN_IP
+    [[ -n "$FOREIGN_IP" ]] || die "Foreign IP is required."
+  fi
+  MTU=$(meta_of "$srcm" MTU); valid_mtu "$MTU" || MTU=$DEFAULT_MTU
+  if grep -Eq '^S3 *= *[1-9]' "$srcconf" 2>/dev/null; then USE_S34=1; else USE_S34=0; fi
+
+  # --- next free interface / subnet ---
+  n=$(next_free_idx) || die "No free tunnel number left (0-255)."
+  set_iface "awg${n}"
+  assign_subnet "$n"
+  nic=$(main_iface); [[ -n "$nic" ]] || die "Cannot detect default network interface."
+
+  # --- the only question ---
+  ask_label
+
+  # --- keys, rotation pool (no overlap with other tunnels), obfuscation ---
+  PRIV=$(awg genkey); FR_PUB=$(echo "$PRIV" | awg pubkey); PSK=$(awg genpsk)
+  ROT_OFFSET=0
+  gen_ports
+  AWG_PORT=$(rot_port 0)
+  gen_profile
+  SELF_ADDR="$FR_ADDR"; IR_PUB=""
+
+  write_foreign_cfg "$nic"
+  ufw_open
+  {
+    echo "ROLE=foreign"; echo "NIC=${nic}"; echo "PORT=${AWG_PORT}"; echo "MTU=${MTU}"
+    echo "IDX=${IDX}"; echo "PEER_ADDR=${IR_ADDR}"; echo "LABEL=${LABEL}"
+    echo "PSK=${PSK}"; echo "PORTS=${PORTS}"; echo "ROT_OFFSET=${ROT_OFFSET}"
+    echo "UFW_PORTS=${UFW_PORTS:-}"
+    echo "TOKEN=$(encode_token)"
+  } > "$META"; chmod 600 "$META"
+  bring_up
+  install_rotation
+
+  echo
+  ok "${IFACE} ready: 10.0.${IDX}.0/30  label=${LABEL:--}  MTU=${MTU}  S3/S4=$([[ $USE_S34 -eq 1 ]] && echo on || echo off)"
+  ok "Port pool: ${PORTS}   (today: ${AWG_PORT})"
+  warn "Open ALL these UDP ports in your PROVIDER's firewall/security group too: ${PORTS}"
+  echo "${YELLOW}${BOLD}Token -> paste on the new Iran server (option 1):${RESET}"
+  echo "${CYAN}$(encode_token)${RESET}"
+  echo
+
+  # --- register the Iran key right here (this script stays open) ---
+  while :; do
+    read -rp "Paste the IRAN public key here when ready (or press Enter to add it later via option 3): " IR_PUB
+    IR_PUB=${IR_PUB// /}
+    if [[ -z "$IR_PUB" ]]; then
+      info "Skipped. Add it later with option 3 (choose ${IFACE})."
+      return 0
+    fi
+    if valid_wg_key "$IR_PUB"; then
+      apply_iran_peer
+      wait_handshake || true
+      return 0
+    fi
+    warn "That does not look like a valid public key (44 chars, base64). Try again, or press Enter to skip."
+  done
+}
+
+# ============================ MENU ============================
+banner
+cat <<EOF
+Select an option:
+  1 - IRAN server      (run this AFTER the foreign server)
+  2 - FOREIGN server   (run this FIRST)
+  3 - FOREIGN: add / update the Iran peer key
+  4 - Diagnostics      (with several tunnels you can pick the ALL-tunnels summary)
+  5 - Uninstall & clean up
+  6 - Emergency port switch (run on BOTH servers)
+  7 - Show token (foreign) / public key (Iran)
+  8 - Overview table of ALL tunnels (state, handshake, traffic, ping)
+  9 - IRAN: edit forwarded ports / KEEP ports (no reinstall, no restart)
+ 10 - FOREIGN: enable / disable RPS tuning
+ 11 - FOREIGN: quick-add another Iran server (one step, key pasted right here)
+EOF
+read -rp "Enter your choice: " CHOICE
+
+case "$CHOICE" in
+2)
+  pick_new_iface
+  assign_subnet "${IFACE#awg}"
+  ask_label
+  install_tools; setup_backend; sysctl_tuning
+  NIC=$(main_iface); [[ -n "$NIC" ]] || die "Cannot detect default network interface."
+  FOREIGN_IP=$(pub_ip)
+  read -rp "Enter FOREIGN server public IP [${FOREIGN_IP:-none}]: " in_ip
+  FOREIGN_IP=${in_ip:-$FOREIGN_IP}
+  [[ -n "$FOREIGN_IP" ]] || die "Foreign IP is required."
+
+  PRIV=$(awg genkey); FR_PUB=$(echo "$PRIV" | awg pubkey); PSK=$(awg genpsk)
+  ROT_OFFSET=0
+
+  read -rp "Enable daily port rotation (10 random ports, switch at 06:00 Iran time)? [Y/n]: " rot
+  if [[ "${rot,,}" == "n" ]]; then
+    PORTS=""
+    DEF_PORT=$(rnd 20000 60000)
+    while port_in_use "$DEF_PORT"; do DEF_PORT=$(rnd 20000 60000); done
+    read -rp "AmneziaWG UDP port [random: ${DEF_PORT}]: " AWG_PORT
+    AWG_PORT=${AWG_PORT:-$DEF_PORT}
+    is_num "$AWG_PORT" && (( AWG_PORT >= 1 && AWG_PORT <= 65535 )) || die "Invalid port."
+    port_in_use "$AWG_PORT" && die "UDP port ${AWG_PORT} is already used by another tunnel on this server (PORT/PORTS in ${CFG_DIR}/*.meta). Pick a different port."
+  else
+    gen_ports
+    AWG_PORT=$(rot_port 0)
+    ok "Port pool : ${PORTS}"
+    ok "Today port: ${AWG_PORT}"
+    ensure_time_sync
+  fi
+  ask_mtu
+
+  read -rp "Enable RPS tuning (spread UDP packet load over all CPU cores)? [Y/n]: " rps_ans
+  [[ "${rps_ans,,}" == "n" ]] || install_rps
+
+  gen_profile
+  SELF_ADDR="$FR_ADDR"; IR_PUB=""
+  write_foreign_cfg "$NIC"
+  ufw_open
+  {
+    echo "ROLE=foreign"; echo "NIC=${NIC}"; echo "PORT=${AWG_PORT}"; echo "MTU=${MTU}"
+    echo "IDX=${IDX}"; echo "PEER_ADDR=${IR_ADDR}"; echo "LABEL=${LABEL}"
+    echo "PSK=${PSK}"; echo "PORTS=${PORTS}"; echo "ROT_OFFSET=${ROT_OFFSET}"
+    echo "UFW_PORTS=${UFW_PORTS:-}"
+    echo "TOKEN=$(encode_token)"
+  } > "$META"; chmod 600 "$META"
+  bring_up
+  install_rotation
+
+  echo
+  if [[ $USE_S34 -eq 1 ]]; then
+    ok "Foreign server configured: ${IFACE} 10.0.${IDX}.0/30 (S3/S4 on, MTU ${MTU})."
+  else
+    ok "Foreign server configured: ${IFACE} 10.0.${IDX}.0/30 (S3/S4 off, MTU ${MTU})."
+  fi
+  if [[ -n "$PORTS" ]]; then
+    warn "Open ALL these UDP ports in your PROVIDER's firewall/security group too: ${PORTS}"
+  fi
+  echo "${YELLOW}${BOLD}Copy this ONE token and paste it on the Iran server (option 1):${RESET}"
+  echo "${CYAN}$(encode_token)${RESET}"
+  echo
+  ;;
+
+1)
+  install_tools; setup_backend; sysctl_tuning
+  NIC=$(main_iface); [[ -n "$NIC" ]] || die "Cannot detect default network interface."
+  echo "Paste the token printed by the FOREIGN server:"
+  read -rp "> " TOKEN
+  decode_token "$TOKEN"
+
+  # The foreign side already decided about S3/S4. If it uses them we MUST support them.
+  if [[ $S3 -gt 0 || $S4 -gt 0 ]] && [[ $USE_S34 -ne 1 ]]; then
+    die "Token uses S3/S4 but the AmneziaWG installed here does not support them (1.x). Upgrade amneziawg, or re-run option 2 on the foreign server using a version without S3/S4."
+  fi
+
+  # tunnel number comes from the token (subnet must match the foreign side)
+  assign_subnet "$TOKEN_IDX"
+  pick_new_iface "awg${TOKEN_IDX}"
+  ask_label
+
+  # Rotation: compute today's port ourselves (the token's port may be a day old)
+  if [[ -n "$PORTS" ]]; then
+    AWG_PORT=$(rot_port 0)
+    ok "Port rotation enabled. Today's port: ${AWG_PORT} (emergency shift ${ROT_OFFSET})"
+    ensure_time_sync
+  fi
+
+  if [[ ${MTU_FROM_TOKEN:-0} -eq 1 ]]; then
+    ok "MTU taken from token: ${MTU}"
+  else
+    ask_mtu
+  fi
+
+  read -rp "TCP ports to KEEP on this Iran server [${KEEP_TCP_PORTS}]: " kp
+  KEEP_TCP_PORTS=${kp:-$KEEP_TCP_PORTS}
+  ensure_ssh_port_kept
+  validate_port_list "$KEEP_TCP_PORTS" || die "Invalid KEEP_TCP_PORTS '${KEEP_TCP_PORTS}'. Use ports/ranges like 22,80,443,10000:10100 - max 15 entries (a range counts as 2; the detected SSH port is included)."
+  ask_forward_mode
+
+  PRIV=$(awg genkey); IR_PUB=$(echo "$PRIV" | awg pubkey)
+  SELF_ADDR="$IR_ADDR"
+  write_iran_cfg "$NIC"
+  {
+    echo "ROLE=iran"; echo "NIC=${NIC}"; echo "PORT=${AWG_PORT}"; echo "MTU=${MTU}"
+    echo "IDX=${IDX}"; echo "PEER_ADDR=${FR_ADDR}"; echo "LABEL=${LABEL}"
+    echo "KEEP_TCP_PORTS=${KEEP_TCP_PORTS}"; echo "FWD_MODE=${FWD_MODE}"; echo "FWD_PORTS=${FWD_PORTS}"
+    echo "PSK=${PSK}"; echo "PORTS=${PORTS}"; echo "ROT_OFFSET=${ROT_OFFSET}"
+  } > "$META"
+  chmod 600 "$META"
+  bring_up
+  install_watchdog
+  install_rotation
+
+  echo
+  ok "Iran server configured: ${IFACE} 10.0.${IDX}.0/30."
+  echo "${YELLOW}${BOLD}Iran public key -> paste it on the FOREIGN server (option 3):${RESET}"
+  echo "${CYAN}${IR_PUB}${RESET}"
+  echo
+  wait_handshake || true
+  ;;
+
+3)
+  pick_existing_iface
+  [[ "$(meta_get ROLE)" == "foreign" ]] || die "${IFACE} is not a foreign-side tunnel."
+  [[ -f "$CFG" ]] || die "No config at ${CFG}."
+  read -rp "Enter IRAN server public key: " IR_PUB
+  IR_PUB=${IR_PUB// /}
+  [[ -n "$IR_PUB" ]] || die "Key is required."
+  valid_wg_key "$IR_PUB" || die "That is not a valid WireGuard/AmneziaWG public key (44 chars, base64)."
+  apply_iran_peer
+  ;;
+
+4)
+  show_all=n
+  if (( $(list_ifaces | wc -l) > 1 )); then
+    read -rp "Show the summary table of ALL tunnels instead of one? [y/N]: " show_all
+  fi
+  if [[ "${show_all,,}" == "y" ]]; then
+    overview
+  else
+    pick_existing_iface
+    diagnostics
+  fi
+  ;;
+
+5)
+  pick_existing_iface
+  UFW_LIST=$(meta_get UFW_PORTS)
+  if [[ -z "$UFW_LIST" && "$(meta_get UFW_OPENED)" == "1" ]]; then
+    UFW_LIST=$(meta_get PORT)   # config written by v4.3
+  fi
+  remove_rotation     # first, so it cannot re-create the interface
+  remove_watchdog
+  systemctl disable --now "awg-quick@${IFACE}" >/dev/null 2>&1 || true
+  awg-quick down "$IFACE" >/dev/null 2>&1 || true
+  if [[ -n "$UFW_LIST" ]] && command -v ufw >/dev/null 2>&1; then
+    for p in ${UFW_LIST//,/ }; do ufw delete allow "${p}/udp" >/dev/null 2>&1; done
+  fi
+  rm -rf "/etc/systemd/system/awg-quick@${IFACE}.service.d"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  rm -f "$CFG" "$META"
+  if ! ls "${CFG_DIR}"/*.meta >/dev/null 2>&1; then   # last tunnel gone -> shared files too
+    remove_rps
+    rm -rf "$CFG_DIR" /etc/sysctl.d/99-awg.conf /etc/sysctl.d/99-awg-conntrack.conf \
+       /etc/modules-load.d/amneziawg.conf /etc/modules-load.d/nf_conntrack.conf /etc/modprobe.d/awg-nf_conntrack.conf
+  fi
+  ok "Cleaned up ${IFACE}."
+  ;;
+
+6)
+  pick_existing_iface
+  emergency_switch
+  ;;
+
+7)
+  pick_existing_iface
+  show_info
+  ;;
+
+8)
+  overview
+  ;;
+
+9)
+  edit_forwarding
+  ;;
+
+10)
+  rps_menu
+  ;;
+
+11)
+  quick_add_iran
+  ;;
+*)
+  die "Invalid choice."
+  ;;
+esac
