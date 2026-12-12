@@ -15,6 +15,7 @@
 #  - NEW v4.7: edit FWD_PORTS / KEEP_TCP_PORTS live, no reinstall (option 9)
 #  - NEW v4.7: automatic RPS tuning on the foreign server (option 10 / at install)
 #  - NEW v4.7: Quick-Add (option 11): add another Iran server in one step, paste its key right there
+#  - NEW v4.7: colored NETPLAS banner, status bar and role-aware menu (foreign / iran / raw server)
 # ============================================================
 
 set -uo pipefail
@@ -61,13 +62,20 @@ set_subnet() { # IDX -> 10.0.IDX.0/30  (.1 foreign, .2 Iran)
 set_iface awg0
 set_subnet 0
 
-# ---------- colors (safe when TERM is unset) ----------
+# ---------- colors (safe when TERM is unset / not a terminal) ----------
 if [[ -t 1 ]] && command -v tput >/dev/null 2>&1 && tput setaf 1 >/dev/null 2>&1; then
   CYAN=$(tput setaf 6); YELLOW=$(tput setaf 3); GREEN=$(tput setaf 2)
-  RED=$(tput setaf 1); BOLD=$(tput bold); RESET=$(tput sgr0)
+  RED=$(tput setaf 1); BLUE=$(tput setaf 4); BOLD=$(tput bold); RESET=$(tput sgr0)
+  DIM=$(tput dim 2>/dev/null || true); GRAY=$DIM
+  if (( $(tput colors 2>/dev/null || echo 0) >= 16 )); then GRAY=$(tput setaf 8); fi
 else
-  CYAN=""; YELLOW=""; GREEN=""; RED=""; BOLD=""; RESET=""
+  CYAN=""; YELLOW=""; GREEN=""; RED=""; BLUE=""; BOLD=""; RESET=""; DIM=""; GRAY=""
 fi
+# thin rules / separators: Unicode only when the locale is UTF-8
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) HL="─"; VL="│" ;;
+  *)                                HL="-"; VL="|" ;;
+esac
 info()  { echo "${CYAN}[*]${RESET} $*"; }
 ok()    { echo "${GREEN}[+]${RESET} $*"; }
 warn()  { echo "${YELLOW}[!]${RESET} $*"; }
@@ -75,12 +83,21 @@ err()   { echo "${RED}[x]${RESET} $*" >&2; }
 die()   { err "$*"; exit 1; }
 
 banner() {
-  echo "${CYAN}${BOLD}"
-  echo "===================================="
-  echo "          GitHub: Netplas"
-  echo "  AmneziaWG Anti-Filter Tunnel v4.7"
-  echo "===================================="
-  echo "${RESET}"
+  local -a art
+  local -a grad=("${BOLD}${CYAN}" "${BOLD}${CYAN}" "${CYAN}" "${BLUE}" "${BOLD}${BLUE}")
+  local i
+  mapfile -t art <<'NETPLAS_ART'
+ _   _ _____ _____ ____  _        _    ____  
+| \ | | ____|_   _|  _ \| |      / \  / ___| 
+|  \| |  _|   | | | |_) | |     / _ \ \___ \ 
+| |\  | |___  | | |  __/| |___ / ___ \ ___) |
+|_| \_|_____| |_| |_|   |_____/_/   \_\____/ 
+NETPLAS_ART
+  echo
+  for i in "${!art[@]}"; do
+    printf '  %s%s%s\n' "${grad[i % ${#grad[@]}]}" "${art[i]}" "$RESET"
+  done
+  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v4.7${RESET}   ${GRAY}GitHub: Netplas${RESET}"
 }
 
 [[ $EUID -eq 0 ]] || die "Run this script as root."
@@ -1465,26 +1482,126 @@ quick_add_iran() {
   done
 }
 
-# ============================ MENU ============================
-banner
-cat <<EOF
-Select an option:
-  1 - IRAN server      (run this AFTER the foreign server)
-  2 - FOREIGN server   (run this FIRST)
-  3 - FOREIGN: add / update the Iran peer key
-  4 - Diagnostics      (with several tunnels you can pick the ALL-tunnels summary)
-  5 - Uninstall & clean up
-  6 - Emergency port switch (run on BOTH servers)
-  7 - Show token (foreign) / public key (Iran)
-  8 - Overview table of ALL tunnels (state, handshake, traffic, ping)
-  9 - IRAN: edit forwarded ports / KEEP ports (no reinstall, no restart)
- 10 - FOREIGN: enable / disable RPS tuning
- 11 - FOREIGN: quick-add another Iran server (one step, key pasted right here)
-EOF
-read -rp "Enter your choice: " CHOICE
+# ---------- role-aware menu ----------
+MENU_W=54
+HAS_FOREIGN=0; HAS_IRAN=0; N_TUNNELS=0
+MENU_ACT=(exit)   # index 0 = Exit; displayed number == index
 
-case "$CHOICE" in
-2)
+detect_roles() {
+  local f r
+  HAS_FOREIGN=0; HAS_IRAN=0; N_TUNNELS=0
+  for f in "${CFG_DIR}"/*.meta; do
+    [[ -e "$f" ]] || continue
+    N_TUNNELS=$((N_TUNNELS + 1))
+    r=$(meta_of "$f" ROLE)
+    [[ "$r" == "foreign" ]] && HAS_FOREIGN=1
+    [[ "$r" == "iran" ]]    && HAS_IRAN=1
+  done
+}
+
+hline() { # N -> N thin-rule characters
+  local i out=""
+  for (( i = 0; i < $1; i++ )); do out+="$HL"; done
+  printf '%s' "$out"
+}
+
+status_bar() {
+  local role rps st sep=" ${GRAY}${VL}${RESET} "
+  if   (( HAS_FOREIGN && HAS_IRAN )); then role="${GREEN}${BOLD}FOREIGN${RESET}+${YELLOW}${BOLD}IRAN${RESET}"
+  elif (( HAS_FOREIGN ));             then role="${GREEN}${BOLD}FOREIGN${RESET}"
+  elif (( HAS_IRAN ));                then role="${YELLOW}${BOLD}IRAN${RESET}"
+  else                                     role="${GRAY}NOT CONFIGURED${RESET}"
+  fi
+  echo
+  echo "  ${GRAY}$(hline "$MENU_W")${RESET}"
+  printf '  Role: %s%sTunnels: %s%s%s' "$role" "$sep" "$BOLD" "$N_TUNNELS" "$RESET"
+  if (( HAS_FOREIGN )); then
+    st=$(rps_status); st=${st%% *}
+    case "$st" in
+      on)  rps="${GREEN}on${RESET}" ;;
+      off) rps="${GRAY}off${RESET}" ;;
+      *)   rps="${GRAY}n/a${RESET}" ;;
+    esac
+    printf '%sRPS: %s' "$sep" "$rps"
+  fi
+  echo
+  echo "  ${GRAY}$(hline "$MENU_W")${RESET}"
+}
+
+menu_section() { # TITLE  ->  "── Title ─────────"
+  local t=$1
+  echo
+  printf '  %s%s%s %s%s%s %s%s%s\n' "$GRAY" "$(hline 2)" "$RESET" "${BOLD}${YELLOW}" "$t" "$RESET" \
+    "$GRAY" "$(hline $(( MENU_W - ${#t} - 4 )))" "$RESET"
+}
+
+menu_item() { # ACTION LABEL [HINT] [danger]
+  local n
+  MENU_ACT+=("$1"); n=$(( ${#MENU_ACT[@]} - 1 ))
+  if [[ "${4:-}" == "danger" ]]; then
+    printf '  %s%-4s%s %s%s%s' "$CYAN" "[${n}]" "$RESET" "$RED" "$2" "$RESET"
+  else
+    printf '  %s%-4s%s %s' "$CYAN" "[${n}]" "$RESET" "$2"
+  fi
+  [[ -n "${3:-}" ]] && printf '  %s%s%s' "$GRAY" "$3" "$RESET"
+  echo
+}
+
+build_menu() {
+  MENU_ACT=(exit)
+  if (( ! HAS_FOREIGN && ! HAS_IRAN )); then
+    menu_section "Setup"
+    menu_item setup_foreign "Setup FOREIGN server" "run this FIRST"
+    menu_item setup_iran    "Setup IRAN server"    "run AFTER the foreign server"
+  else
+    if (( HAS_FOREIGN )); then
+      menu_section "Tunnels"
+      menu_item quick_add "Quick-add another Iran server"
+      menu_item peer_key  "Add / update Iran peer key"
+      menu_item overview  "Overview (ALL tunnels)"
+      menu_item diag_one  "Diagnostics"
+      menu_section "Manage"
+      menu_item show_info    "Show token"
+      menu_item emergency    "Emergency port switch"
+      menu_item rps          "RPS tuning"
+      menu_item setup_foreign "Advanced: manual new foreign tunnel"
+      menu_item uninstall    "Uninstall tunnel" "" danger
+    fi
+    if (( HAS_IRAN )); then
+      if (( HAS_FOREIGN )); then
+        menu_section "Iran side"
+        menu_item show_info "Show token / Iran public key"
+        menu_item edit_fwd  "Edit forwarded / KEEP ports (live)"
+        menu_item setup_iran "Add another Iran tunnel"
+      else
+        menu_section "Monitor"
+        menu_item diag      "Diagnostics / Overview"
+        menu_item show_info "Show Iran public key"
+        menu_section "Manage"
+        menu_item edit_fwd  "Edit forwarded / KEEP ports (live)"
+        menu_item emergency "Emergency port switch"
+        menu_item setup_iran "Add another tunnel"
+        menu_item uninstall "Uninstall tunnel" "" danger
+      fi
+    fi
+  fi
+  echo
+  printf '  %s%-4s %s%s\n' "$GRAY" "[0]" "Exit" "$RESET"
+}
+
+# ============================ MENU ============================
+detect_roles
+banner
+status_bar
+build_menu
+echo
+read -rp "  Select [0-$(( ${#MENU_ACT[@]} - 1 ))]: " CHOICE
+is_num "$CHOICE" && (( CHOICE < ${#MENU_ACT[@]} )) || die "Invalid choice."
+ACTION=${MENU_ACT[$CHOICE]}
+echo
+
+case "$ACTION" in
+setup_foreign)
   pick_new_iface
   assign_subnet "${IFACE#awg}"
   ask_label
@@ -1547,7 +1664,7 @@ case "$CHOICE" in
   echo
   ;;
 
-1)
+setup_iran)
   install_tools; setup_backend; sysctl_tuning
   NIC=$(main_iface); [[ -n "$NIC" ]] || die "Cannot detect default network interface."
   echo "Paste the token printed by the FOREIGN server:"
@@ -1605,7 +1722,7 @@ case "$CHOICE" in
   wait_handshake || true
   ;;
 
-3)
+peer_key)
   pick_existing_iface
   [[ "$(meta_get ROLE)" == "foreign" ]] || die "${IFACE} is not a foreign-side tunnel."
   [[ -f "$CFG" ]] || die "No config at ${CFG}."
@@ -1616,7 +1733,7 @@ case "$CHOICE" in
   apply_iran_peer
   ;;
 
-4)
+diag)
   show_all=n
   if (( $(list_ifaces | wc -l) > 1 )); then
     read -rp "Show the summary table of ALL tunnels instead of one? [y/N]: " show_all
@@ -1629,7 +1746,7 @@ case "$CHOICE" in
   fi
   ;;
 
-5)
+uninstall)
   pick_existing_iface
   UFW_LIST=$(meta_get UFW_PORTS)
   if [[ -z "$UFW_LIST" && "$(meta_get UFW_OPENED)" == "1" ]]; then
@@ -1653,29 +1770,38 @@ case "$CHOICE" in
   ok "Cleaned up ${IFACE}."
   ;;
 
-6)
+emergency)
   pick_existing_iface
   emergency_switch
   ;;
 
-7)
+show_info)
   pick_existing_iface
   show_info
   ;;
 
-8)
+overview)
   overview
   ;;
 
-9)
+diag_one)
+  pick_existing_iface
+  diagnostics
+  ;;
+
+exit)
+  exit 0
+  ;;
+
+edit_fwd)
   edit_forwarding
   ;;
 
-10)
+rps)
   rps_menu
   ;;
 
-11)
+quick_add)
   quick_add_iran
   ;;
 *)
