@@ -16,6 +16,7 @@
 #  - NEW v4.7: automatic RPS tuning on the foreign server (option 10 / at install)
 #  - NEW v4.7: Quick-Add (option 11): add another Iran server in one step, paste its key right there
 #  - NEW v4.7: colored NETPLAS banner, status bar and a static, categorized menu (fixed option numbers)
+#  - NEW v4.7: persistent traffic stats with vnstat (option 12): main NIC + every tunnel, survives port rotation
 # ============================================================
 
 set -uo pipefail
@@ -261,6 +262,7 @@ install_tools() {
   fi
   command -v awg >/dev/null 2>&1 || die "'awg' still not found."
   ok "amneziawg-tools ready ($(command -v awg))."
+  install_vnstat || true
 }
 
 kernel_ok() {
@@ -1455,6 +1457,7 @@ quick_add_iran() {
     echo "TOKEN=$(encode_token)"
   } > "$META"; chmod 600 "$META"
   bring_up
+  vnstat_register "$nic" "$IFACE"
   install_rotation
 
   echo
@@ -1479,6 +1482,80 @@ quick_add_iran() {
       return 0
     fi
     warn "That does not look like a valid public key (44 chars, base64). Try again, or press Enter to skip."
+  done
+}
+
+# ---------- vnstat traffic stats (persistent across port rotation) ----------
+vnstat_ok() { command -v vnstat >/dev/null 2>&1; }
+
+install_vnstat() {
+  if ! vnstat_ok; then
+    info "Installing vnstat..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq >/dev/null 2>&1 || true
+    apt-get install -y -qq vnstat >/dev/null 2>&1 || { warn "vnstat could not be installed (traffic stats unavailable)."; return 1; }
+  fi
+  systemctl enable --now vnstat >/dev/null 2>&1 || warn "Could not enable the vnstat service."
+  vnstat_ok && ok "vnstat is ready (service enabled)."
+}
+
+# Registers interfaces in the vnstat database. Safe to call repeatedly; the
+# daemon is only restarted when something new was actually added.
+vnstat_register() { # IFACE...
+  vnstat_ok || return 0
+  local i added=0
+  for i in "$@"; do
+    [[ -n "$i" ]] || continue
+    vnstat --add -i "$i" >/dev/null 2>&1 && added=1 || true
+  done
+  (( added )) && { systemctl restart vnstat >/dev/null 2>&1 || true; }
+  return 0
+}
+
+traffic_row() { # DISPLAY_NAME COLOR IFACE
+  local disp=$1 col=$2 i=$3 out cell
+  local -a f
+  out=$(vnstat --oneline b -i "$i" 2>/dev/null | head -n1)
+  IFS=';' read -ra f <<< "$out"
+  printf -v cell '%-26s' "$disp"
+  if (( ${#f[@]} >= 11 )) && is_num "${f[3]:-}" && is_num "${f[4]:-}" && is_num "${f[5]:-}" && is_num "${f[10]:-}"; then
+    printf '  %s%s%s  %10s / %10s = %10s  %12s\n' "$col" "$cell" "$RESET" \
+      "$(human_bytes "${f[3]}")" "$(human_bytes "${f[4]}")" "$(human_bytes "${f[5]}")" "$(human_bytes "${f[10]}")"
+  elif (( ${#f[@]} >= 11 )); then   # older vnstat without byte mode: show its own units
+    printf '  %s%s%s  %10s / %10s = %10s  %12s\n' "$col" "$cell" "$RESET" "${f[3]}" "${f[4]}" "${f[5]}" "${f[10]}"
+  else
+    printf '  %s%s%s  %s%-36s%s  %s%12s%s\n' "$col" "$cell" "$RESET" "$GRAY" "collecting..." "$RESET" "$GRAY" "-" "$RESET"
+  fi
+}
+
+traffic_stats() {
+  local nic x label in w=78
+  if ! vnstat_ok; then
+    read -rp "vnstat is not installed on this server. Install it now? [Y/n]: " in
+    if [[ "${in,,}" == "n" ]]; then info "Cancelled."; return 0; fi
+    install_vnstat || return 1
+  fi
+  nic=$(main_iface)
+  vnstat_register "$nic" $(list_ifaces)
+
+  menu_section "Traffic Summary (vnstat)" "$w"
+  printf '  %s%-26s  %-36s  %12s%s\n' "$BOLD" "INTERFACE" "TODAY (RX / TX = TOTAL)" "THIS MONTH" "$RESET"
+  echo "  ${GRAY}$(hline "$w")${RESET}"
+  [[ -n "$nic" ]] && traffic_row "${nic} (SERVER/DC)" "${BOLD}${YELLOW}" "$nic"
+  for x in $(list_ifaces); do
+    label=$(meta_of "${CFG_DIR}/${x}.meta" LABEL)
+    traffic_row "${x}${label:+ (${label})}" "$CYAN" "$x"
+  done
+  echo
+  echo "  ${GRAY}Days/months follow this server's clock (TZ $(date +%Z)) - keep that in mind when comparing with the datacenter graph.${RESET}"
+  echo
+
+  while :; do
+    read -rp "  View daily breakdown for an interface? (e.g. ${nic:-eth0} / awg0, Enter to exit): " in
+    [[ -n "$in" ]] || break
+    [[ "$in" =~ ^[A-Za-z0-9_.:-]+$ ]] || { warn "Invalid interface name."; continue; }
+    vnstat -d -i "$in" || warn "No data for '${in}' yet."
+    echo
   done
 }
 
@@ -1527,11 +1604,11 @@ status_bar() {
   echo "  ${GRAY}$(hline "$MENU_W")${RESET}"
 }
 
-menu_section() { # TITLE  ->  "── Title ─────────"
-  local t=$1
+menu_section() { # TITLE [WIDTH]  ->  "── Title ─────────"
+  local t=$1 w=${2:-$MENU_W}
   echo
   printf '  %s%s%s %s%s%s %s%s%s\n' "$GRAY" "$(hline 2)" "$RESET" "${BOLD}${YELLOW}" "$t" "$RESET" \
-    "$GRAY" "$(hline $(( MENU_W - ${#t} - 4 )))" "$RESET"
+    "$GRAY" "$(hline $(( w - ${#t} - 4 )))" "$RESET"
 }
 
 menu_item() { # NUMBER LABEL [HINT] [danger]   (numbers are FIXED, see the case below)
@@ -1556,6 +1633,7 @@ build_menu() {
   menu_item 4  "Diagnostics"
   menu_item 7  "Show token / public key"
   menu_item 8  "Overview table of ALL tunnels"
+  menu_item 12 "Traffic stats (daily / monthly)"
 
   menu_section "Manage"
   menu_item 6  "Emergency port switch"                    "run on BOTH servers"
@@ -1573,7 +1651,7 @@ banner
 status_bar
 build_menu
 echo
-read -rp "  Select [0-11]: " CHOICE
+read -rp "  Select [0-12]: " CHOICE
 echo
 
 case "$CHOICE" in
@@ -1624,6 +1702,7 @@ case "$CHOICE" in
     echo "TOKEN=$(encode_token)"
   } > "$META"; chmod 600 "$META"
   bring_up
+  vnstat_register "$NIC" "$IFACE"
   install_rotation
 
   echo
@@ -1687,6 +1766,7 @@ case "$CHOICE" in
   } > "$META"
   chmod 600 "$META"
   bring_up
+  vnstat_register "$NIC" "$IFACE"
   install_watchdog
   install_rotation
 
@@ -1732,6 +1812,7 @@ case "$CHOICE" in
   remove_watchdog
   systemctl disable --now "awg-quick@${IFACE}" >/dev/null 2>&1 || true
   awg-quick down "$IFACE" >/dev/null 2>&1 || true
+  vnstat --remove --force -i "$IFACE" >/dev/null 2>&1 || true
   if [[ -n "$UFW_LIST" ]] && command -v ufw >/dev/null 2>&1; then
     for p in ${UFW_LIST//,/ }; do ufw delete allow "${p}/udp" >/dev/null 2>&1; done
   fi
@@ -1774,6 +1855,10 @@ case "$CHOICE" in
 
 11)
   quick_add_iran
+  ;;
+
+12)
+  traffic_stats
   ;;
 *)
   die "Invalid choice."
