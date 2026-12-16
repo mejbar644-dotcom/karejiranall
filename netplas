@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 #  GitHub: Netplas
-#  AmneziaWG Anti-Filter Tunnel v4.7 (Iran <-> Foreign)
+#  AmneziaWG Anti-Filter Tunnel v4.8 (Iran <-> Foreign)
 #  - Auto-detect SSH port on the Iran server (never lock yourself out)
 #  - Token v4.3 (S3/S4/MTU at the end) + backward compat with v4 / v4.2
 #  - S3/S4 only written when the installed amneziawg supports them
@@ -98,7 +98,7 @@ NETPLAS_ART
   for i in "${!art[@]}"; do
     printf '  %s%s%s\n' "${grad[i % ${#grad[@]}]}" "${art[i]}" "$RESET"
   done
-  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v4.7${RESET}   ${GRAY}GitHub: Netplas${RESET}"
+  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v4.8${RESET}   ${GRAY}GitHub: Netplas${RESET}"
 }
 
 [[ $EUID -eq 0 ]] || die "Run this script as root."
@@ -121,6 +121,7 @@ valid_mtu() { is_num "${1:-}" && (( $1 >= 576 && $1 <= 1500 )); }
 
 ask_mtu() { # sets MTU
   local in
+  info "Higher MTU (1360-1380) = fewer packets and less CPU; 1280 is the safest. Same value on both sides."
   read -rp "Tunnel MTU [${DEFAULT_MTU}]: " in
   MTU=${in:-$DEFAULT_MTU}
   valid_mtu "$MTU" || die "Invalid MTU '${MTU}' (allowed: 576-1500)."
@@ -355,7 +356,11 @@ gen_profile() {
 
   if [[ $USE_S34 -eq 1 ]]; then
     S3=$(rnd 10 60)
-    S4=$(rnd 10 30)
+    case "${S4_MODE:-normal}" in
+      off) S4=0 ;;
+      low) S4=$(rnd 4 8) ;;
+      *)   S4=$(rnd 10 30) ;;
+    esac
   else
     S3=0; S4=0
   fi
@@ -433,9 +438,9 @@ S1 = ${S1}
 S2 = ${S2}
 EOF
   # S3/S4 only when supported by this install AND enabled by the token
-  if [[ $USE_S34 -eq 1 && ${S3:-0} -gt 0 && ${S4:-0} -gt 0 ]]; then
-    echo "S3 = ${S3}"
-    echo "S4 = ${S4}"
+  if [[ $USE_S34 -eq 1 ]]; then
+    (( ${S3:-0} > 0 )) && echo "S3 = ${S3}"
+    (( ${S4:-0} > 0 )) && echo "S4 = ${S4}"
   fi
   cat <<EOF
 H1 = ${H1}
@@ -476,6 +481,7 @@ PostUp = iptables -t nat -C POSTROUTING -o %i -j MASQUERADE 2>/dev/null || iptab
 PostUp = iptables -C FORWARD -i ${NIC} -o %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i ${NIC} -o %i -j ACCEPT
 PostUp = iptables -C FORWARD -i %i -o ${NIC} -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -o ${NIC} -j ACCEPT
 PostUp = iptables -t mangle -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostUp = [ -x /usr/local/bin/awg-rps.sh ] && /usr/local/bin/awg-rps.sh --iface %i || true
 PostDown = iptables -t nat -D PREROUTING -i ${NIC} -j ${C} 2>/dev/null || true
 PostDown = iptables -t nat -F ${C} 2>/dev/null || true
 PostDown = iptables -t nat -X ${C} 2>/dev/null || true
@@ -505,6 +511,7 @@ PostUp = iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 
 PostUp = iptables -C FORWARD -o %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o %i -j ACCEPT
 PostUp = iptables -t nat -C POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE
 PostUp = iptables -t mangle -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostUp = [ -x /usr/local/bin/awg-rps.sh ] && /usr/local/bin/awg-rps.sh --iface %i || true
 PostDown = iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null || true
 PostDown = iptables -D FORWARD -o %i -j ACCEPT 2>/dev/null || true
 PostDown = iptables -t nat -D POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE 2>/dev/null || true
@@ -591,11 +598,14 @@ conntrack_tuning() {
   echo "options nf_conntrack hashsize=${hs}" > /etc/modprobe.d/awg-nf_conntrack.conf
   cat > /etc/sysctl.d/99-awg-conntrack.conf <<EOF
 net.netfilter.nf_conntrack_max=${max}
-net.netfilter.nf_conntrack_tcp_timeout_established=86400
+net.netfilter.nf_conntrack_tcp_timeout_established=3600
+net.netfilter.nf_conntrack_tcp_timeout_time_wait=30
+net.netfilter.nf_conntrack_tcp_timeout_close_wait=60
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait=60
 EOF
   [[ -w /sys/module/nf_conntrack/parameters/hashsize ]] && echo "$hs" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null
   if sysctl -q -p /etc/sysctl.d/99-awg-conntrack.conf >/dev/null 2>&1; then
-    ok "conntrack table: max=${max}, established timeout 24h."
+    ok "conntrack table: max=${max}, established timeout 1h."
   else
     warn "Could not apply conntrack settings (container? the host controls them)."
   fi
@@ -614,15 +624,23 @@ net.core.wmem_max=16777216
 net.core.rmem_default=262144
 net.core.wmem_default=262144
 net.core.netdev_max_backlog=5000
+net.core.rps_sock_flow_entries=32768
 EOF
+  local k v
+  for k in netdev_budget=600 netdev_budget_usecs=8000; do
+    v=${k%%=*}
+    [[ -e "/proc/sys/net/core/${v}" ]] && echo "net.core.${k}" >> /etc/sysctl.d/99-awg.conf
+  done
   sysctl -q --system >/dev/null 2>&1 || true
   conntrack_tuning
 }
 
-# ---------- RPS tuning (foreign) ----------
-# Spreads receive-side packet processing (softirq) of the main NIC across ALL
-# CPU cores so one core cannot saturate under heavy UDP load. Persistent via a
-# oneshot systemd unit (or @reboot cron). The boot script re-detects the NIC.
+# ---------- RPS tuning (Iran + foreign) ----------
+# Spreads receive-side processing of the tunnel interfaces (awg*) over all CPUs.
+# The main NIC gets RPS only if it has fewer RX queues than CPUs (NIC_RPS=auto).
+RPS_CONF="/etc/default/awg-rps"
+RPS_POSTUP='PostUp = [ -x /usr/local/bin/awg-rps.sh ] && /usr/local/bin/awg-rps.sh --iface %i || true'
+
 cpu_mask() { # N cpus -> hex mask in /sys format (comma-separated 32-bit words)
   local n=$1 rem full out="" i
   rem=$(( n % 32 )); full=$(( n / 32 ))
@@ -632,16 +650,20 @@ cpu_mask() { # N cpus -> hex mask in /sys format (comma-separated 32-bit words)
 }
 
 rps_status() {
-  local nic m
-  nic=$(main_iface)
-  m=$(cat "/sys/class/net/${nic}/queues/rx-0/rps_cpus" 2>/dev/null || true)
-  if [[ -z "$m" ]]; then echo "n/a"
-  elif [[ -z "${m//[0,]/}" ]]; then echo "off (${m})"
-  else echo "on (${m})"; fi
+  local d m on=0 out=""
+  for d in /sys/class/net/awg[0-9]* "/sys/class/net/$(main_iface)"; do
+    [[ -r "$d/queues/rx-0/rps_cpus" ]] || continue
+    m=$(cat "$d/queues/rx-0/rps_cpus")
+    [[ -n "${m//[0,]/}" ]] && on=1
+    out="${out:+${out} }${d##*/}=${m}"
+  done
+  if [[ -z "$out" ]]; then echo "n/a"
+  elif (( on )); then echo "on (${out})"
+  else echo "off (${out})"; fi
 }
 
 install_rps() {
-  local cpus; cpus=$(nproc --all 2>/dev/null || nproc)
+  local cpus nic nq; cpus=$(nproc --all 2>/dev/null || nproc)
   if (( cpus < 2 )); then
     warn "Only one CPU core - RPS is pointless here, skipping."
     return 0
@@ -650,23 +672,53 @@ install_rps() {
     echo '#!/usr/bin/env bash'
     declare -f main_iface cpu_mask
     cat <<'EOF'
-# awg-rps.sh [--off]  : spread RX packet processing of the main NIC over all CPUs
-nic=$(main_iface)
-[[ -n "$nic" && -d "/sys/class/net/${nic}/queues" ]] || { echo "RPS: main NIC not found"; exit 1; }
+# awg-rps.sh [--off | --iface NAME]
+SYS=${AWG_SYS:-/sys/class/net}
+NIC_RPS=auto   # auto | on | off
+[[ -r /etc/default/awg-rps ]] && . /etc/default/awg-rps
 cpus=$(nproc --all 2>/dev/null || nproc)
+mask=$(cpu_mask "$cpus")
 flow=32768
-if [[ "${1:-}" == "--off" ]]; then mask=0; entries=0; per=0; else mask=$(cpu_mask "$cpus"); entries=$flow; fi
-queues=(/sys/class/net/"${nic}"/queues/rx-*)
-nq=${#queues[@]}
-[[ "${1:-}" == "--off" ]] || per=$(( flow / nq ))
-sysctl -qw net.core.rps_sock_flow_entries="$entries" 2>/dev/null
 done_q=0
-for q in "${queues[@]}"; do
-  [[ -w "$q/rps_cpus" ]] || continue
-  echo "$mask" > "$q/rps_cpus" 2>/dev/null && done_q=$((done_q + 1))
-  [[ -w "$q/rps_flow_cnt" ]] && echo "$per" > "$q/rps_flow_cnt" 2>/dev/null
+
+set_rps() { # DEV MASK
+  local q per=0 queues=("$SYS/$1"/queues/rx-*)
+  [[ -n "${2//[0,]/}" ]] && per=$(( flow / ${#queues[@]} ))
+  for q in "${queues[@]}"; do
+    [[ -w "$q/rps_cpus" ]] || continue
+    echo "$2" > "$q/rps_cpus" 2>/dev/null && done_q=$((done_q + 1))
+    [[ -w "$q/rps_flow_cnt" ]] && echo "$per" > "$q/rps_flow_cnt" 2>/dev/null
+  done
+  echo "RPS $1: mask=$2"
+}
+
+if [[ "${1:-}" == "--off" ]]; then
+  sysctl -qw net.core.rps_sock_flow_entries=0 2>/dev/null
+else
+  sysctl -qw net.core.rps_sock_flow_entries="$flow" 2>/dev/null
+fi
+
+if [[ "${1:-}" == "--iface" ]]; then
+  set_rps "${2:?interface name}" "$mask"
+  (( done_q > 0 )); exit
+fi
+
+for d in "$SYS"/awg[0-9]*; do
+  [[ -d "$d" ]] || continue
+  if [[ "${1:-}" == "--off" ]]; then set_rps "${d##*/}" 0; else set_rps "${d##*/}" "$mask"; fi
 done
-echo "RPS ${nic}: cpus=${cpus} mask=${mask} queues_set=${done_q}/${nq}"
+
+nic=$(main_iface)
+if [[ -n "$nic" && -d "$SYS/$nic/queues" ]]; then
+  queues=("$SYS/$nic"/queues/rx-*)
+  nic_mask=0
+  if [[ "${1:-}" != "--off" ]]; then
+    if [[ "$NIC_RPS" == "on" ]] || { [[ "$NIC_RPS" == "auto" ]] && (( ${#queues[@]} < cpus )); }; then
+      nic_mask=$mask
+    fi
+  fi
+  set_rps "$nic" "$nic_mask"
+fi
 (( done_q > 0 ))
 EOF
   } > "$RPS_BIN"
@@ -695,29 +747,88 @@ EOF
   fi
 
   if "$RPS_BIN"; then
-    ok "RPS enabled on the main NIC (persistent across reboots)."
+    ok "RPS enabled (persistent across reboots and tunnel restarts)."
   else
-    warn "RPS could not be applied (container / virtual NIC where /sys is read-only?). Nothing was changed."
+    warn "RPS could not be applied (no interface yet, or /sys is read-only)."
   fi
+
+  nic=$(main_iface); nq=$(ls -d "/sys/class/net/${nic}/queues/rx-"* 2>/dev/null | wc -l)
+  if (( nq >= cpus )) && ! systemctl is-active --quiet irqbalance 2>/dev/null; then
+    warn "${nic} has ${nq} RX queues but irqbalance is not active. Check IRQ spread in /proc/interrupts."
+  fi
+}
+
+# Adds the PostUp line to existing configs (no reinstall, no restart).
+add_rps_postup() {
+  local x
+  for x in $(list_ifaces); do
+    (
+      set_iface "$x"
+      [[ -f "$CFG" ]] || exit 0
+      grep -qF 'awg-rps.sh --iface' "$CFG" && exit 0
+      exec 9>"$LOCK"
+      flock -w 60 9 || exit 1
+      umask 077
+      awk -v L="$RPS_POSTUP" '{print} /^\[Interface\]/{print L}' "$CFG" > "${CFG}.new" \
+        && grep -qF 'awg-rps.sh --iface' "${CFG}.new" && mv "${CFG}.new" "$CFG"
+    ) || warn "Could not add the RPS PostUp line to ${x}."
+  done
 }
 
 remove_rps() {
   [[ -e "$RPS_BIN" || -e "$RPS_UNIT" || -e "$RPS_CRON" ]] || return 0
   [[ -x "$RPS_BIN" ]] && "$RPS_BIN" --off >/dev/null 2>&1
   systemctl disable awg-rps.service >/dev/null 2>&1 || true
-  rm -f "$RPS_UNIT" "$RPS_CRON" "$RPS_BIN"
+  rm -f "$RPS_UNIT" "$RPS_CRON" "$RPS_BIN" "$RPS_CONF"
   systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
 rps_menu() {
-  local a
-  echo "RPS status (main NIC, rx-0): $(rps_status)"
+  local a n
+  echo "RPS status: $(rps_status)"
   read -rp "[e]nable / [d]isable / Enter to cancel: " a
   case "${a,,}" in
-    e*) install_rps ;;
+    e*) read -rp "RPS on main NIC: auto / on / off [auto]: " n
+        case "${n,,}" in on|off) n=${n,,} ;; *) n=auto ;; esac
+        echo "NIC_RPS=${n}" > "$RPS_CONF"
+        sysctl_tuning     # also applies the new conntrack timeouts
+        install_rps
+        [[ -x "$RPS_BIN" ]] && add_rps_postup ;;
     d*) remove_rps; ok "RPS disabled." ;;
     *)  info "No change." ;;
   esac
+}
+
+# ---------- S4 padding (added to every DATA packet) ----------
+ask_s4() { # sets S4_MODE
+  local a
+  echo "S4 padding: 1) normal 10-30 bytes   2) low 4-8 (busy servers)   3) off"
+  read -rp "Choice [1]: " a
+  case "$a" in 2) S4_MODE=low ;; 3) S4_MODE=off ;; *) S4_MODE=normal ;; esac
+}
+
+set_s4() { # change S4 on an existing tunnel; the value MUST match on both sides
+  local new role
+  pick_existing_iface
+  role=$(meta_get ROLE)
+  grep -Eq '^S[34] *=' "$CFG" || die "${IFACE} runs without S3/S4; nothing to change."
+  echo "Current S4: $(awk '/^S4 /{print $3}' "$CFG") (empty = off)"
+  read -rp "New S4 (0 = off, max 32; use the SAME number on both servers): " new
+  is_num "$new" && (( new <= 32 )) || die "Invalid value."
+  exec 9>"$LOCK"
+  flock -w 60 9 || die "A port rotation is in progress, try again in a minute."
+  sed -i '/^S4 *=/d' "$CFG"
+  (( new > 0 )) && sed -i "/^S2 *=/a S4 = ${new}" "$CFG"
+  exec 9>&-
+  if [[ "$role" == "foreign" ]]; then # keep the stored token in sync
+    decode_token "$(meta_get TOKEN)"
+    S4=$new; PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
+    ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
+    MTU=${MTU:-$(meta_get MTU)}
+    meta_set TOKEN "$(encode_token)"
+  fi
+  bring_up
+  warn "The tunnel stays down until the OTHER server has S4=${new} too."
 }
 
 # ---------- UFW (foreign) ----------
@@ -1029,7 +1140,7 @@ diagnostics() {
   fi
   echo "Mode           : ${mode}"
   echo "Conntrack      : $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo ?) / $(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo ?)"
-  [[ "$role" == "foreign" ]] && echo "RPS (rx-0)     : $(rps_status)"
+  echo "RPS (rx-0)     : $(rps_status)"
   echo "systemd active : $(systemctl is-active "awg-quick@${IFACE}" 2>/dev/null || echo n/a)"
   echo "systemd enabled: $(systemctl is-enabled "awg-quick@${IFACE}" 2>/dev/null || echo n/a)"
   if [[ "$role" == "iran" ]]; then
@@ -1429,6 +1540,10 @@ quick_add_iran() {
   fi
   MTU=$(meta_of "$srcm" MTU); valid_mtu "$MTU" || MTU=$DEFAULT_MTU
   if grep -Eq '^S3 *= *[1-9]' "$srcconf" 2>/dev/null; then USE_S34=1; else USE_S34=0; fi
+  local s4src; s4src=$(awk '/^S4 /{print $3}' "$srcconf")
+  if   [[ -z "$s4src" ]]; then S4_MODE=off
+  elif (( s4src < 10 )); then S4_MODE=low
+  else S4_MODE=normal; fi
 
   # --- next free interface / subnet ---
   n=$(next_free_idx) || die "No free tunnel number left (0-255)."
@@ -1591,7 +1706,7 @@ status_bar() {
   echo
   echo "  ${GRAY}$(hline "$MENU_W")${RESET}"
   printf '  Role: %s%sTunnels: %s%s%s' "$role" "$sep" "$BOLD" "$N_TUNNELS" "$RESET"
-  if (( HAS_FOREIGN )); then
+  if (( HAS_FOREIGN || HAS_IRAN )); then
     st=$(rps_status); st=${st%% *}
     case "$st" in
       on)  rps="${GREEN}on${RESET}" ;;
@@ -1638,7 +1753,8 @@ build_menu() {
   menu_section "Manage"
   menu_item 6  "Emergency port switch"                    "run on BOTH servers"
   menu_item 9  "IRAN: edit forwarded / KEEP ports"
-  menu_item 10 "FOREIGN: enable / disable RPS"
+  menu_item 10 "Enable / disable RPS (both servers)"
+  menu_item 13 "Change S4 padding"                      "run on BOTH servers"
   menu_item 5  "Uninstall & clean up" "" danger
 
   echo
@@ -1651,7 +1767,7 @@ banner
 status_bar
 build_menu
 echo
-read -rp "  Select [0-12]: " CHOICE
+read -rp "  Select [0-13]: " CHOICE
 echo
 
 case "$CHOICE" in
@@ -1686,6 +1802,7 @@ case "$CHOICE" in
     ensure_time_sync
   fi
   ask_mtu
+  [[ $USE_S34 -eq 1 ]] && ask_s4
 
   read -rp "Enable RPS tuning (spread UDP packet load over all CPU cores)? [Y/n]: " rps_ans
   [[ "${rps_ans,,}" == "n" ]] || install_rps
@@ -1754,6 +1871,9 @@ case "$CHOICE" in
   ensure_ssh_port_kept
   validate_port_list "$KEEP_TCP_PORTS" || die "Invalid KEEP_TCP_PORTS '${KEEP_TCP_PORTS}'. Use ports/ranges like 22,80,443,10000:10100 - max 15 entries (a range counts as 2; the detected SSH port is included)."
   ask_forward_mode
+
+  read -rp "Enable RPS tuning (spread packet load over all CPU cores)? [Y/n]: " rps_ans
+  [[ "${rps_ans,,}" == "n" ]] || install_rps
 
   PRIV=$(awg genkey); IR_PUB=$(echo "$PRIV" | awg pubkey)
   SELF_ADDR="$IR_ADDR"
@@ -1859,6 +1979,10 @@ case "$CHOICE" in
 
 12)
   traffic_stats
+  ;;
+
+13)
+  set_s4
   ;;
 *)
   die "Invalid choice."
