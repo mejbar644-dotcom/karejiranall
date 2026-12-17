@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 #  GitHub: Netplas
-#  AmneziaWG Anti-Filter Tunnel v4.8 (Iran <-> Foreign)
+#  AmneziaWG Anti-Filter Tunnel v4.9.1 (Iran <-> Foreign)
 #  - Auto-detect SSH port on the Iran server (never lock yourself out)
 #  - Token v4.3 (S3/S4/MTU at the end) + backward compat with v4 / v4.2
 #  - S3/S4 only written when the installed amneziawg supports them
@@ -98,7 +98,7 @@ NETPLAS_ART
   for i in "${!art[@]}"; do
     printf '  %s%s%s\n' "${grad[i % ${#grad[@]}]}" "${art[i]}" "$RESET"
   done
-  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v4.8${RESET}   ${GRAY}GitHub: Netplas${RESET}"
+  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v4.9.1${RESET}   ${GRAY}GitHub: Netplas${RESET}"
 }
 
 [[ $EUID -eq 0 ]] || die "Run this script as root."
@@ -477,15 +477,17 @@ PostUp = iptables -t nat -F ${C}
 PostUp = iptables -t nat -C PREROUTING -i ${NIC} -j ${C} 2>/dev/null || iptables -t nat -I PREROUTING 1 -i ${NIC} -j ${C}
 PostUp = iptables -t nat -A ${C} -p udp -m multiport --dports ${PORTS:-$AWG_PORT} -j RETURN
 ${fw}
-PostUp = iptables -t nat -C POSTROUTING -o %i -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o %i -j MASQUERADE
+PostUp = iptables -t nat -C POSTROUTING -o %i -j SNAT --to-source ${IR_ADDR} 2>/dev/null || iptables -t nat -A POSTROUTING -o %i -j SNAT --to-source ${IR_ADDR}
 PostUp = iptables -C FORWARD -i ${NIC} -o %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i ${NIC} -o %i -j ACCEPT
 PostUp = iptables -C FORWARD -i %i -o ${NIC} -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -o ${NIC} -j ACCEPT
 PostUp = iptables -t mangle -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 PostUp = [ -x /usr/local/bin/awg-rps.sh ] && /usr/local/bin/awg-rps.sh --iface %i || true
+PostUp = [ -x /usr/local/bin/awg-lb.sh ] && /usr/local/bin/awg-lb.sh --sync || true
+PreDown = [ -x /usr/local/bin/awg-lb.sh ] && /usr/local/bin/awg-lb.sh --drain %i || true
 PostDown = iptables -t nat -D PREROUTING -i ${NIC} -j ${C} 2>/dev/null || true
 PostDown = iptables -t nat -F ${C} 2>/dev/null || true
 PostDown = iptables -t nat -X ${C} 2>/dev/null || true
-PostDown = iptables -t nat -D POSTROUTING -o %i -j MASQUERADE 2>/dev/null || true
+PostDown = iptables -t nat -D POSTROUTING -o %i -j SNAT --to-source ${IR_ADDR} 2>/dev/null || true
 PostDown = iptables -D FORWARD -i ${NIC} -o %i -j ACCEPT 2>/dev/null || true
 PostDown = iptables -D FORWARD -i %i -o ${NIC} -j ACCEPT 2>/dev/null || true
 PostDown = iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
@@ -619,11 +621,11 @@ net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 net.ipv4.tcp_mtu_probing=1
 # UDP buffers (prevents packet loss under high load)
-net.core.rmem_max=16777216
-net.core.wmem_max=16777216
+net.core.rmem_max=33554432
+net.core.wmem_max=33554432
 net.core.rmem_default=262144
 net.core.wmem_default=262144
-net.core.netdev_max_backlog=5000
+net.core.netdev_max_backlog=16384
 net.core.rps_sock_flow_entries=32768
 EOF
   local k v
@@ -637,7 +639,7 @@ EOF
 
 # ---------- RPS tuning (Iran + foreign) ----------
 # Spreads receive-side processing of the tunnel interfaces (awg*) over all CPUs.
-# The main NIC gets RPS only if it has fewer RX queues than CPUs (NIC_RPS=auto).
+# The main NIC gets RPS only if it has a single RX queue (NIC_RPS=auto).
 RPS_CONF="/etc/default/awg-rps"
 RPS_POSTUP='PostUp = [ -x /usr/local/bin/awg-rps.sh ] && /usr/local/bin/awg-rps.sh --iface %i || true'
 
@@ -708,12 +710,41 @@ for d in "$SYS"/awg[0-9]*; do
   if [[ "${1:-}" == "--off" ]]; then set_rps "${d##*/}" 0; else set_rps "${d##*/}" "$mask"; fi
 done
 
+tune_nic() { # every step is optional: unsupported drivers are skipped
+  command -v ethtool >/dev/null 2>&1 || return 0
+  local mr mt cr ct args=()
+  # hash UDP on ports too, so parallel tunnels can use different RX queues
+  if ethtool -N "$1" rx-flow-hash udp4 sdfn >/dev/null 2>&1 \
+     || ethtool -n "$1" rx-flow-hash udp4 2>/dev/null | grep -q 'bytes 0 & 1'; then
+    echo "NIC $1: UDP RSS uses IP+port"
+  else
+    echo "NIC $1: UDP RSS by port is NOT supported (parallel tunnels may share one queue; try NIC_RPS=on)"
+  fi
+  read -r mr mt cr ct < <(ethtool -g "$1" 2>/dev/null | awk '/^Pre-set/{s=1} /^Current/{s=2} /^RX:/{r[s]=$2} /^TX:/{t[s]=$2} END{print r[1]+0, t[1]+0, r[2]+0, t[2]+0}')
+  (( ${mr:-0} > 4096 )) && mr=4096
+  (( ${mt:-0} > 4096 )) && mt=4096
+  (( ${cr:-0} < ${mr:-0} )) && args+=(rx "$mr")
+  (( ${ct:-0} < ${mt:-0} )) && args+=(tx "$mt")
+  if (( ${#args[@]} )); then # may reset the link for a moment
+    ethtool -G "$1" "${args[@]}" >/dev/null 2>&1 && echo "NIC $1: ring ${args[*]}"
+  fi
+  ethtool -K "$1" rx-udp-gro-forwarding on >/dev/null 2>&1
+  ethtool -K "$1" rx-gro-list off >/dev/null 2>&1
+  if ethtool -k "$1" 2>/dev/null | grep -q '^rx-udp-gro-forwarding: on'; then
+    echo "NIC $1: UDP GRO forwarding is on"
+  else
+    echo "NIC $1: UDP GRO forwarding is NOT supported / still off"
+  fi
+  return 0
+}
+
 nic=$(main_iface)
 if [[ -n "$nic" && -d "$SYS/$nic/queues" ]]; then
+  [[ "${1:-}" == "--off" ]] || tune_nic "$nic"
   queues=("$SYS/$nic"/queues/rx-*)
   nic_mask=0
   if [[ "${1:-}" != "--off" ]]; then
-    if [[ "$NIC_RPS" == "on" ]] || { [[ "$NIC_RPS" == "auto" ]] && (( ${#queues[@]} < cpus )); }; then
+    if [[ "$NIC_RPS" == "on" ]] || { [[ "$NIC_RPS" == "auto" ]] && (( ${#queues[@]} == 1 )); }; then
       nic_mask=$mask
     fi
   fi
@@ -746,6 +777,9 @@ EOF
     chmod 644 "$RPS_CRON"
   fi
 
+  command -v ethtool >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ethtool >/dev/null 2>&1 \
+    || warn "ethtool could not be installed; NIC tuning skipped."
+
   if "$RPS_BIN"; then
     ok "RPS enabled (persistent across reboots and tunnel restarts)."
   else
@@ -753,8 +787,14 @@ EOF
   fi
 
   nic=$(main_iface); nq=$(ls -d "/sys/class/net/${nic}/queues/rx-"* 2>/dev/null | wc -l)
-  if (( nq >= cpus )) && ! systemctl is-active --quiet irqbalance 2>/dev/null; then
-    warn "${nic} has ${nq} RX queues but irqbalance is not active. Check IRQ spread in /proc/interrupts."
+  if (( nq >= 2 )) && [[ -d /run/systemd/system ]]; then
+    systemctl cat irqbalance.service >/dev/null 2>&1 \
+      || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq irqbalance >/dev/null 2>&1
+    if systemctl enable --now irqbalance >/dev/null 2>&1; then
+      ok "irqbalance is active (${nic} has ${nq} RX queues)."
+    else
+      warn "irqbalance could not be installed/started."
+    fi
   fi
 }
 
@@ -793,7 +833,8 @@ rps_menu() {
         echo "NIC_RPS=${n}" > "$RPS_CONF"
         sysctl_tuning     # also applies the new conntrack timeouts
         install_rps
-        [[ -x "$RPS_BIN" ]] && add_rps_postup ;;
+        [[ -x "$RPS_BIN" ]] && add_rps_postup
+        upgrade_existing ;;
     d*) remove_rps; ok "RPS disabled." ;;
     *)  info "No change." ;;
   esac
@@ -829,6 +870,230 @@ set_s4() { # change S4 on an existing tunnel; the value MUST match on both sides
   fi
   bring_up
   warn "The tunnel stays down until the OTHER server has S4=${new} too."
+}
+
+# ---------- apply v4.9 changes to already-configured tunnels ----------
+upgrade_existing() {
+  local x
+  for x in $(list_ifaces); do
+    (
+      set_iface "$x"; idx=$(meta_get IDX); set_subnet "${idx:-0}"
+      [[ -f "$CFG" ]] || exit 0
+      exec 9>"$LOCK"
+      flock -w 60 9 || { warn "${x} is busy (rotation/watchdog); run the upgrade again."; exit 1; }
+      if [[ "$(meta_get ROLE)" == "iran" ]]; then
+        sed -i "s/-o %i -j MASQUERADE/-o %i -j SNAT --to-source ${IR_ADDR}/g" "$CFG"
+        if iptables -t nat -C POSTROUTING -o "$x" -j MASQUERADE 2>/dev/null; then
+          iptables -t nat -A POSTROUTING -o "$x" -j SNAT --to-source "$IR_ADDR" \
+            && iptables -t nat -D POSTROUTING -o "$x" -j MASQUERADE
+        fi
+        if ! grep -qF 'awg-lb.sh --drain' "$CFG"; then
+          umask 077
+          awk '/^PostDown/ && !done {
+                 print "PostUp = [ -x /usr/local/bin/awg-lb.sh ] && /usr/local/bin/awg-lb.sh --sync || true"
+                 print "PreDown = [ -x /usr/local/bin/awg-lb.sh ] && /usr/local/bin/awg-lb.sh --drain %i || true"
+                 done=1 } {print}' "$CFG" > "${CFG}.new" && mv "${CFG}.new" "$CFG"
+        fi
+      fi
+      chmod 600 "$CFG"
+      exec 9>&-
+      PORTS=$(meta_get PORTS)
+      if [[ -n "$PORTS" ]]; then
+        install_rotation >/dev/null
+        systemctl restart "awg-rotate@${x}" >/dev/null 2>&1 || true
+      fi
+    )
+  done
+}
+
+# ---------- multi-tunnel load balancing (Iran) ----------
+LB_CONF="${CFG_DIR}/lb.conf"
+LB_BIN="/usr/local/bin/awg-lb.sh"
+LB_UNIT="/etc/systemd/system/awg-lb.service"
+
+write_lb_bin() {
+  cat > "$LB_BIN" <<'EOF'
+#!/usr/bin/env bash
+# awg-lb.sh --sync | --drain IFACE | --loop
+CFG_DIR=${AWG_CFG_DIR:-/etc/amnezia/amneziawg}
+RUN=${AWG_LB_RUN:-/run/awg-lb}
+CHAIN=AWG_LB
+mkdir -p "$RUN"
+[[ -r "$CFG_DIR/lb.conf" ]] || exit 0
+. "$CFG_DIR/lb.conf"
+meta() { sed -n "s/^$2=//p" "$CFG_DIR/$1.meta" 2>/dev/null | head -n1; }
+alive() { ip link show "$1" >/dev/null 2>&1; }
+
+sync_rules() (
+  flock -w 10 8 || exit 1
+  read -r first _ <<< "$LB_IFACES"
+  nic=$(meta "$first" NIC); keep=$(meta "$first" KEEP_TCP_PORTS)
+  match=""
+  [[ "$(meta "$first" FWD_MODE)" == "selective" ]] && match="-m multiport --dports $(meta "$first" FWD_PORTS)"
+  [[ -n "$nic" && -n "$keep" ]] || exit 1
+  members=()
+  for x in $LB_IFACES; do alive "$x" && [[ ! -e "$RUN/$x.down" ]] && members+=("$x"); done
+  if (( ! ${#members[@]} )); then for x in $LB_IFACES; do alive "$x" && members+=("$x"); done; fi
+  (( ${#members[@]} )) || read -ra members <<< "$LB_IFACES"
+  n=${#members[@]}
+  rules=$(
+    echo "*nat"; echo ":$CHAIN - [0:0]"; echo "-F $CHAIN"
+    for f in "$CFG_DIR"/*.meta; do
+      x=$(basename "$f" .meta); [[ "$(meta "$x" ROLE)" == "iran" ]] || continue
+      pool=$(meta "$x" PORTS); pool=${pool:-$(meta "$x" PORT)}
+      [[ -n "$pool" ]] || continue
+      echo "-A $CHAIN -p udp -m multiport --dports $pool -j RETURN"
+    done
+    echo "-A $CHAIN -p tcp -m multiport --dports $keep -j RETURN"
+    for proto in tcp udp; do
+      for (( i = 0; i < n; i++ )); do
+        stat=""
+        (( n - i > 1 )) && stat="-m statistic --mode nth --every $((n - i)) --packet 0"
+        idx=$(meta "${members[i]}" IDX)
+        echo "-A $CHAIN -p $proto $match $stat -j DNAT --to-destination 10.0.${idx:-0}.1"
+      done
+    done
+    echo "COMMIT"
+  )
+  if [[ "$rules" != "$(cat "$RUN/applied" 2>/dev/null)" ]] || ! iptables -t nat -L "$CHAIN" -n >/dev/null 2>&1; then
+    iptables-restore --noflush <<< "$rules" || exit 1
+    printf '%s\n' "$rules" > "$RUN/applied"
+    logger -t awg-lb "active tunnels: ${members[*]}" 2>/dev/null
+  fi
+  # the LB jump must stay above the per-tunnel chains
+  if [[ "$(iptables -t nat -S PREROUTING | grep -m1 '^-A')" != "-A PREROUTING -i $nic -j $CHAIN" ]]; then
+    while iptables -t nat -D PREROUTING -i "$nic" -j "$CHAIN" 2>/dev/null; do :; done
+    iptables -t nat -I PREROUTING 1 -i "$nic" -j "$CHAIN"
+  fi
+) 8>"$RUN/lock"
+
+case "${1:-}" in
+  --sync) sync_rules ;;
+  --drain)
+    [[ " $LB_IFACES " == *" ${2:-x} "* ]] || exit 0
+    date +%s > "$RUN/$2.down"; sync_rules ;;
+  --loop)
+    declare -A good bad
+    while [[ -r "$CFG_DIR/lb.conf" ]]; do
+      . "$CFG_DIR/lb.conf"
+      for x in $LB_IFACES; do
+        since=$(cat "$RUN/$x.down" 2>/dev/null || echo 0)
+        (( $(date +%s) - since < 5 )) && good[$x]=0
+        peer=$(meta "$x" PEER_ADDR)
+        if alive "$x" && ping -c1 -W1 -I "$x" "$peer" >/dev/null 2>&1; then
+          bad[$x]=0; good[$x]=$(( ${good[$x]:-0} + 1 ))
+          (( good[$x] >= 2 )) && rm -f "$RUN/$x.down"
+        else
+          good[$x]=0; bad[$x]=$(( ${bad[$x]:-0} + 1 ))
+          (( bad[$x] >= 3 )) && [[ ! -e "$RUN/$x.down" ]] && date +%s > "$RUN/$x.down"
+          # dead for a long time: forget pinned connections so they move over
+          (( bad[$x] == 30 )) && conntrack -D --reply-src "$peer" >/dev/null 2>&1
+        fi
+      done
+      sync_rules
+      sleep 3
+    done ;;
+  *) echo "usage: awg-lb.sh --sync | --drain IFACE | --loop"; exit 1 ;;
+esac
+EOF
+  chmod 755 "$LB_BIN"
+}
+
+lb_remove() {
+  local nic
+  systemctl disable --now awg-lb >/dev/null 2>&1 || true
+  nic=$(main_iface)
+  rm -f "$LB_CONF" "$LB_BIN" "$LB_UNIT"
+  while iptables -t nat -D PREROUTING -i "$nic" -j AWG_LB 2>/dev/null; do :; done
+  iptables -t nat -F AWG_LB 2>/dev/null; iptables -t nat -X AWG_LB 2>/dev/null
+  rm -rf /run/awg-lb
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+lb_enable() {
+  local x pick host first_host="" n=0
+  local -a all=()
+  [[ -d /run/systemd/system ]] || die "Load balancing needs systemd."
+  for x in $(list_ifaces); do
+    [[ "$(meta_of "${CFG_DIR}/${x}.meta" ROLE)" == "iran" ]] && all+=("$x")
+  done
+  (( ${#all[@]} >= 2 )) || die "Create at least two tunnels to the same foreign server first."
+  read -rp "Tunnels to balance [${all[*]}]: " pick
+  pick=${pick:-${all[*]}}
+  for x in $pick; do
+    [[ " ${all[*]} " == *" $x "* ]] || die "'${x}' is not an Iran tunnel here."
+    host=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "${CFG_DIR}/${x}.conf")
+    first_host=${first_host:-$host}
+    [[ "$host" == "$first_host" ]] || die "All tunnels must go to the SAME foreign server."
+    n=$((n + 1))
+  done
+  (( n >= 2 && n <= 8 )) || die "Choose 2 to 8 tunnels."
+  command -v conntrack >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq conntrack >/dev/null 2>&1 \
+    || warn "conntrack tool not installed: connections of a dead tunnel expire by themselves."
+  upgrade_existing
+  echo "LB_IFACES=\"$(echo $pick)\"" > "$LB_CONF"; chmod 600 "$LB_CONF"
+  write_lb_bin
+  cat > "$LB_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG load balancer and health check
+After=network-online.target
+
+[Service]
+ExecStart=${LB_BIN} --loop
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  rm -rf /run/awg-lb
+  systemctl daemon-reload
+  systemctl enable awg-lb >/dev/null 2>&1
+  systemctl restart awg-lb
+  sleep 2
+  if iptables -t nat -L AWG_LB -n >/dev/null 2>&1; then
+    ok "Load balancing active over: $(echo $pick)"
+    warn "KEEP / forward settings are taken from $(echo $pick | cut -d' ' -f1) (change them with option 9)."
+    warn "On the FOREIGN server, any rule or service bound to awg0 / 10.0.0.1 must also cover the other tunnels."
+  else
+    err "AWG_LB chain was not created. Check: journalctl -u awg-lb"
+  fi
+}
+
+lb_menu() {
+  local a
+  read -rp "Load balance: [e]nable / [d]isable / [s]tatus: " a
+  case "${a,,}" in
+    e*) lb_enable ;;
+    d*) lb_remove; ok "Load balancing disabled." ;;
+    s*) [[ -f "$LB_CONF" ]] || { info "Not enabled."; return 0; }
+        cat "$LB_CONF"
+        echo "Drained: $(ls /run/awg-lb/*.down 2>/dev/null | xargs -rn1 basename | tr '\n' ' ')"
+        iptables -t nat -L AWG_LB -n -v ;;
+    *)  info "No change." ;;
+  esac
+}
+
+# ---------- MTU of an existing tunnel ----------
+set_mtu() {
+  local new
+  pick_existing_iface
+  echo "Current MTU: $(meta_get MTU)"
+  read -rp "New MTU (576-1420; use the SAME value on both servers): " new
+  valid_mtu "$new" && (( new <= 1420 )) || die "Invalid MTU."
+  exec 9>"$LOCK"
+  flock -w 60 9 || die "A port rotation is in progress, try again in a minute."
+  sed -i "s/^MTU *=.*/MTU = ${new}/" "$CFG"
+  meta_set MTU "$new"
+  exec 9>&-
+  ip link set dev "$IFACE" mtu "$new" 2>/dev/null && ok "Applied live (no restart)."
+  if [[ "$(meta_get ROLE)" == "foreign" ]]; then # keep the stored token in sync
+    decode_token "$(meta_get TOKEN)"
+    MTU=$new; PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
+    ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
+    meta_set TOKEN "$(encode_token)"
+  fi
+  ok "MTU of ${IFACE} is ${new}. Set the same on the other server."
 }
 
 # ---------- UFW (foreign) ----------
@@ -1012,6 +1277,10 @@ rotate_once() {
   # (a failed restart must be retried on the next loop)
   [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1 && return 0
 
+  if [[ "${1:-}" == "stagger" && "$new" != "$cur" ]]; then
+    local idx; idx=$(meta_get IDX); sleep $(( ${idx:-0} % 8 * 45 ))
+  fi
+
   exec 9>"$LOCK"
   flock -w 120 9 || { exec 9>&-; return 1; }
   # re-check under the lock: the watchdog/another run may have fixed it meanwhile
@@ -1052,7 +1321,7 @@ if [[ "${1:-}" == "--once" ]]; then
 fi
 
 while true; do
-  rotate_once
+  rotate_once stagger
   sleep 20
 done
 EOF
@@ -1755,6 +2024,8 @@ build_menu() {
   menu_item 9  "IRAN: edit forwarded / KEEP ports"
   menu_item 10 "Enable / disable RPS (both servers)"
   menu_item 13 "Change S4 padding"                      "run on BOTH servers"
+  menu_item 14 "IRAN: multi-tunnel load balance"
+  menu_item 15 "Change tunnel MTU"                      "run on BOTH servers"
   menu_item 5  "Uninstall & clean up" "" danger
 
   echo
@@ -1767,7 +2038,7 @@ banner
 status_bar
 build_menu
 echo
-read -rp "  Select [0-13]: " CHOICE
+read -rp "  Select [0-15]: " CHOICE
 echo
 
 case "$CHOICE" in
@@ -1928,6 +2199,9 @@ case "$CHOICE" in
   if [[ -z "$UFW_LIST" && "$(meta_get UFW_OPENED)" == "1" ]]; then
     UFW_LIST=$(meta_get PORT)   # config written by v4.3
   fi
+  if grep -qw "$IFACE" "$LB_CONF" 2>/dev/null; then
+    lb_remove; warn "Load balancing removed; enable it again with option 14 if needed."
+  fi
   remove_rotation     # first, so it cannot re-create the interface
   remove_watchdog
   systemctl disable --now "awg-quick@${IFACE}" >/dev/null 2>&1 || true
@@ -1983,6 +2257,14 @@ case "$CHOICE" in
 
 13)
   set_s4
+  ;;
+
+14)
+  lb_menu
+  ;;
+
+15)
+  set_mtu
   ;;
 *)
   die "Invalid choice."
