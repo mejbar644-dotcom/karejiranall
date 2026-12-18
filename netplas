@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 #  GitHub: Netplas
-#  AmneziaWG Anti-Filter Tunnel v4.9.1 (Iran <-> Foreign)
+#  AmneziaWG Anti-Filter Tunnel v4.10.0 (Iran <-> Foreign)
 #  - Auto-detect SSH port on the Iran server (never lock yourself out)
 #  - Token v4.3 (S3/S4/MTU at the end) + backward compat with v4 / v4.2
 #  - S3/S4 only written when the installed amneziawg supports them
@@ -19,12 +19,14 @@
 #  - NEW v4.7: persistent traffic stats with vnstat (option 12): main NIC + every tunnel, survives port rotation
 # ============================================================
 
+# v4.10: AUTO PARALLEL TUNNELS - extra tunnels are derived from the main tunnel's PSK (no tokens to copy);
+#        the Iran side adds one automatically when a CPU core saturates (option 16)
 set -uo pipefail
 
 CFG_DIR="/etc/amnezia/amneziawg"
 CIDR="30"
 KEEP_TCP_PORTS="22,80,443,10052"   # ports that must stay on the Iran server
-DEFAULT_MTU=1280
+DEFAULT_MTU=1380
 TOKEN_VER="v4.5"
 
 WATCHDOG_BIN="/usr/local/bin/awg-watchdog.sh"
@@ -98,7 +100,7 @@ NETPLAS_ART
   for i in "${!art[@]}"; do
     printf '  %s%s%s\n' "${grad[i % ${#grad[@]}]}" "${art[i]}" "$RESET"
   done
-  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v4.9.1${RESET}   ${GRAY}GitHub: Netplas${RESET}"
+  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v4.10.0${RESET}   ${GRAY}GitHub: Netplas${RESET}"
 }
 
 [[ $EUID -eq 0 ]] || die "Run this script as root."
@@ -466,12 +468,14 @@ iran_rule_specs() {
 }
 
 write_iran_cfg() {
-  local NIC=$1 C="$DNAT_CHAIN" fw
+  local NIC=$1 C="$DNAT_CHAIN" fw nt
   mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"
   fw=$(iran_rule_specs | sed 's/^/PostUp = iptables -t nat /')
+  nt=$(notrack_lines "${PORTS:-$AWG_PORT}")
   { common_iface_block
     cat <<EOF
 PostUp = sysctl -qw net.ipv4.ip_forward=1
+${nt}
 PostUp = iptables -t nat -N ${C} 2>/dev/null || true
 PostUp = iptables -t nat -F ${C}
 PostUp = iptables -t nat -C PREROUTING -i ${NIC} -j ${C} 2>/dev/null || iptables -t nat -I PREROUTING 1 -i ${NIC} -j ${C}
@@ -504,11 +508,13 @@ EOF
 }
 
 write_foreign_cfg() {
-  local NIC=$1
+  local NIC=$1 nt
+  nt=$(notrack_lines "${PORTS:-$AWG_PORT}")
   mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"
   { common_iface_block
     cat <<EOF
 PostUp = sysctl -qw net.ipv4.ip_forward=1
+${nt}
 PostUp = iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -j ACCEPT
 PostUp = iptables -C FORWARD -o %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o %i -j ACCEPT
 PostUp = iptables -t nat -C POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE
@@ -675,6 +681,7 @@ install_rps() {
     declare -f main_iface cpu_mask
     cat <<'EOF'
 # awg-rps.sh [--off | --iface NAME]
+# rps-v2
 SYS=${AWG_SYS:-/sys/class/net}
 NIC_RPS=auto   # auto | on | off
 [[ -r /etc/default/awg-rps ]] && . /etc/default/awg-rps
@@ -744,7 +751,7 @@ if [[ -n "$nic" && -d "$SYS/$nic/queues" ]]; then
   queues=("$SYS/$nic"/queues/rx-*)
   nic_mask=0
   if [[ "${1:-}" != "--off" ]]; then
-    if [[ "$NIC_RPS" == "on" ]] || { [[ "$NIC_RPS" == "auto" ]] && (( ${#queues[@]} == 1 )); }; then
+    if [[ "$NIC_RPS" != "off" ]]; then   # auto = on: RPS re-hashes by IP+PORT even if the NIC (e.g. vmxnet3) only hashes IPs
       nic_mask=$mask
     fi
   fi
@@ -2026,19 +2033,428 @@ build_menu() {
   menu_item 13 "Change S4 padding"                      "run on BOTH servers"
   menu_item 14 "IRAN: multi-tunnel load balance"
   menu_item 15 "Change tunnel MTU"                      "run on BOTH servers"
+  menu_item 16 "Parallel tunnels (auto-add on CPU load)" "run on BOTH servers"
   menu_item 5  "Uninstall & clean up" "" danger
 
   echo
   printf '  %s%-4s %s%s\n' "$GRAY" "[0]" "Exit" "$RESET"
 }
 
+# ---------- NOTRACK for the tunnel's outer UDP ports ----------
+# The encrypted UDP flow of every tunnel port must not go through conntrack:
+# that lookup/insert per packet is what pins one CPU core at 100%.
+notrack_lines() { # POOL(comma list) -> PostUp/PostDown lines
+  local P=$1
+  cat <<EOT
+PostUp = iptables -t raw -C PREROUTING -p udp -m multiport --dports ${P} -j CT --notrack 2>/dev/null || iptables -t raw -I PREROUTING 1 -p udp -m multiport --dports ${P} -j CT --notrack 2>/dev/null || true
+PostUp = iptables -t raw -C OUTPUT -p udp -m multiport --sports ${P} -j CT --notrack 2>/dev/null || iptables -t raw -I OUTPUT 1 -p udp -m multiport --sports ${P} -j CT --notrack 2>/dev/null || true
+PostUp = iptables -C INPUT -p udp -m multiport --dports ${P} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp -m multiport --dports ${P} -j ACCEPT 2>/dev/null || true
+PostDown = iptables -t raw -D PREROUTING -p udp -m multiport --dports ${P} -j CT --notrack 2>/dev/null || true
+PostDown = iptables -t raw -D OUTPUT -p udp -m multiport --sports ${P} -j CT --notrack 2>/dev/null || true
+PostDown = iptables -D INPUT -p udp -m multiport --dports ${P} -j ACCEPT 2>/dev/null || true
+EOT
+}
+
+# Patches already-installed tunnels (config + live rules, no restart). Idempotent.
+ensure_notrack() {
+  local x
+  for x in $(list_ifaces); do
+    (
+      set_iface "$x"
+      [[ -f "$CFG" ]] || exit 0
+      grep -q -- '-t raw' "$CFG" && exit 0
+      pool=$(meta_get PORTS); pool=${pool:-$(meta_get PORT)}
+      [[ -n "$pool" ]] || exit 0
+      lines=$(notrack_lines "$pool")
+      exec 9>"$LOCK"
+      flock -w 20 9 || exit 1
+      umask 077
+      printf '%s\n' "$lines" > "${CFG}.nt"
+      awk -v F="${CFG}.nt" '/^PostDown/ && !d { while ((getline l < F) > 0) print l; close(F); d=1 } {print}' "$CFG" > "${CFG}.new" \
+        && grep -q -- '-t raw' "${CFG}.new" && mv "${CFG}.new" "$CFG"
+      rm -f "${CFG}.nt" "${CFG}.new"; chmod 600 "$CFG"
+      exec 9>&-
+      while IFS= read -r l; do
+        [[ "$l" == "PostUp = "* ]] && eval "${l#PostUp = }" >/dev/null 2>&1
+      done <<< "$lines"
+      exit 0
+    )
+  done
+}
+
+# ---------- AUTO PARALLEL TUNNELS (v4.10) ----------
+# Every extra tunnel is DERIVED from the main tunnel's PSK (keys, obfuscation
+# profile, port pool), so both servers compute identical settings on their own:
+# nothing has to be copied between servers.  The foreign server pre-stages all
+# extra tunnels (idle); the Iran server creates them one by one - at once and/or
+# automatically when a single CPU core is saturated - and load-balances them.
+PAR_CONF="${CFG_DIR}/parallel.conf"
+PAR_MAIN="/usr/local/bin/netplas.sh"
+AS_BIN="/usr/local/bin/awg-autoscale.sh"
+AS_UNIT="/etc/systemd/system/awg-autoscale.service"
+
+par_hash() { printf '%s' "$1" | sha256sum | cut -c1-64; }
+
+par_num() { # SEED MIN MAX -> deterministic integer
+  local h; h=$(par_hash "$1")
+  echo $(( $2 + (0x${h:0:12} % ($3 - $2 + 1)) ))
+}
+
+par_b64() { # SEED -> deterministic 32-byte key in base64
+  local h; h=$(par_hash "$1")
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'print pack("H*", $ARGV[0])' "$h" | base64 -w0
+  else
+    printf '%s' "$h" | xxd -r -p | base64 -w0
+  fi
+}
+
+par_load() { # reads parallel.conf + main tunnel data into P_* ; 1 = not usable
+  [[ -r "$PAR_CONF" ]] || return 1
+  . "$PAR_CONF"
+  PAR_MMETA="${CFG_DIR}/${PAR_MASTER:-awg0}.meta"
+  [[ -f "$PAR_MMETA" ]] || return 1
+  P_ROLE=$(meta_of "$PAR_MMETA" ROLE)
+  P_IDX=$(meta_of "$PAR_MMETA" IDX); P_IDX=${P_IDX:-0}
+  P_PSK=$(meta_of "$PAR_MMETA" PSK)
+  P_MTU=$(meta_of "$PAR_MMETA" MTU); valid_mtu "$P_MTU" || P_MTU=$DEFAULT_MTU
+  P_MPORTS=$(meta_of "$PAR_MMETA" PORTS); P_MPORTS=${P_MPORTS:-$(meta_of "$PAR_MMETA" PORT)}
+  P_S3=$(awk '/^S3 /{print $3}' "${CFG_DIR}/${PAR_MASTER}.conf" 2>/dev/null); P_S3=${P_S3:-0}
+  P_S4=$(awk '/^S4 /{print $3}' "${CFG_DIR}/${PAR_MASTER}.conf" 2>/dev/null); P_S4=${P_S4:-0}
+  is_num "$P_IDX" && (( P_IDX <= 19 )) || return 1
+  [[ -n "$P_PSK" && -n "$P_ROLE" ]]
+}
+
+par_cidx() { echo $(( 100 + P_IDX * 8 + $1 - 1 )); } # child K (1-7) -> tunnel number
+
+par_pool() { # K -> PORTS (10 unique ports, never overlapping the main pool or earlier children)
+  local fam=",${P_MPORTS}," j c p
+  local -a arr
+  for (( j = 1; j <= $1; j++ )); do
+    arr=(); c=0
+    while (( ${#arr[@]} < 10 )); do
+      p=$(par_num "port:${P_PSK}:${j}:${c}" 20000 60000); c=$((c + 1))
+      [[ "$fam" == *",${p},"* ]] && continue
+      arr+=("$p"); fam+="${p},"
+    done
+    (( j == $1 )) && PORTS=$(IFS=,; echo "${arr[*]}")
+  done
+}
+
+par_profile() { # SEED -> JC.. H4 (same S3/S4 usage as the main tunnel)
+  local s=$1
+  JC=$(par_num "jc:$s" 3 8)
+  JMIN=$(par_num "jmin:$s" 40 90)
+  JMAX=$(par_num "jmax:$s" $((JMIN + 60)) 1000)
+  S1=$(par_num "s1:$s" 20 140); S2=$(par_num "s2:$s" 20 140)
+  (( S1 + 56 == S2 )) && S2=$((S2 + 1))
+  if (( P_S3 > 0 )); then
+    USE_S34=1
+    S3=$(par_num "s3:$s" 10 60)
+    if   (( P_S4 == 0 )); then S4=0
+    elif (( P_S4 < 10 )); then S4=$(par_num "s4:$s" 4 8)
+    else                       S4=$(par_num "s4:$s" 10 30); fi
+  else
+    USE_S34=0; S3=0; S4=0
+  fi
+  H1=$(par_num "h1:$s" 100000 2147483000); H2=$(par_num "h2:$s" 100000 2147483000)
+  H3=$(par_num "h3:$s" 100000 2147483000); H4=$(par_num "h4:$s" 100000 2147483000)
+  while [[ "$H2" == "$H1" ]]; do H2=$((H2 + 1)); done
+  while [[ "$H3" == "$H1" || "$H3" == "$H2" ]]; do H3=$((H3 + 1)); done
+  while [[ "$H4" == "$H1" || "$H4" == "$H2" || "$H4" == "$H3" ]]; do H4=$((H4 + 1)); done
+}
+
+# Creates extra tunnel K (1-7) on THIS server. Run it inside a subshell: ( par_make_child K )
+par_make_child() {
+  local k=$1 cidx seed nic frpriv irpriv
+  cidx=$(par_cidx "$k")
+  (( cidx <= 255 )) || die "Parallel tunnel number out of range."
+  set_iface "awg${cidx}"
+  [[ -e "$CFG" && -e "$META" ]] && return 0
+  assign_subnet "$cidx"
+  nic=$(meta_of "$PAR_MMETA" NIC); [[ -n "$nic" ]] || nic=$(main_iface)
+  [[ -n "$nic" ]] || die "Cannot detect default network interface."
+
+  seed="${P_PSK}:${k}"
+  PSK=$(par_b64 "psk:${seed}")
+  frpriv=$(par_b64 "key:fr:${seed}"); irpriv=$(par_b64 "key:ir:${seed}")
+  FR_PUB=$(printf '%s\n' "$frpriv" | awg pubkey)
+  IR_PUB=$(printf '%s\n' "$irpriv" | awg pubkey)
+  MTU=$P_MTU; ROT_OFFSET=0
+  par_pool "$k"
+  AWG_PORT=$(rot_port 0)
+  par_profile "$seed"
+  LABEL="par${k}"
+
+  if [[ "$P_ROLE" == "iran" ]]; then
+    FOREIGN_IP=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "${CFG_DIR}/${PAR_MASTER}.conf" | head -n1)
+    KEEP_TCP_PORTS=$(meta_of "$PAR_MMETA" KEEP_TCP_PORTS)
+    FWD_MODE=$(meta_of "$PAR_MMETA" FWD_MODE); FWD_MODE=${FWD_MODE:-all}
+    FWD_PORTS=$(meta_of "$PAR_MMETA" FWD_PORTS)
+    PRIV=$irpriv; SELF_ADDR="$IR_ADDR"
+    write_iran_cfg "$nic"
+    {
+      echo "ROLE=iran"; echo "NIC=${nic}"; echo "PORT=${AWG_PORT}"; echo "MTU=${MTU}"
+      echo "IDX=${IDX}"; echo "PEER_ADDR=${FR_ADDR}"; echo "LABEL=${LABEL}"
+      echo "KEEP_TCP_PORTS=${KEEP_TCP_PORTS}"; echo "FWD_MODE=${FWD_MODE}"; echo "FWD_PORTS=${FWD_PORTS}"
+      echo "PSK=${PSK}"; echo "PORTS=${PORTS}"; echo "ROT_OFFSET=${ROT_OFFSET}"
+    } > "$META"; chmod 600 "$META"
+    bring_up
+    vnstat_register "$nic" "$IFACE"
+    install_watchdog
+    install_rotation
+  else
+    FOREIGN_IP=$(meta_of "$PAR_MMETA" TOKEN | base64 -d 2>/dev/null | cut -d'|' -f2)
+    [[ "$FOREIGN_IP" =~ ^[A-Za-z0-9.:-]+$ ]] || FOREIGN_IP=$(pub_ip)
+    PRIV=$frpriv; SELF_ADDR="$FR_ADDR"
+    write_foreign_cfg "$nic"
+    ufw_open
+    {
+      echo "ROLE=foreign"; echo "NIC=${nic}"; echo "PORT=${AWG_PORT}"; echo "MTU=${MTU}"
+      echo "IDX=${IDX}"; echo "PEER_ADDR=${IR_ADDR}"; echo "LABEL=${LABEL}"
+      echo "PSK=${PSK}"; echo "PORTS=${PORTS}"; echo "ROT_OFFSET=${ROT_OFFSET}"
+      echo "UFW_PORTS=${UFW_PORTS:-}"
+      echo "TOKEN=$(encode_token)"
+    } > "$META"; chmod 600 "$META"
+    bring_up
+    vnstat_register "$nic" "$IFACE"
+    install_rotation
+  fi
+  ok "Parallel tunnel ${IFACE} (10.0.${IDX}.0/30) is up."
+}
+
+# Non-interactive load balancer setup (merges with an existing LB_IFACES list).
+lb_apply() { # "awg0 awg100 ..."
+  local pick=$1 x first=0 LB_IFACES=""
+  [[ -d /run/systemd/system ]] || { warn "Load balancing needs systemd."; return 1; }
+  if [[ -f "$LB_CONF" ]]; then
+    . "$LB_CONF"
+  else
+    first=1
+    command -v conntrack >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq conntrack >/dev/null 2>&1 || true
+    upgrade_existing
+  fi
+  for x in $pick; do
+    case " ${LB_IFACES} " in *" ${x} "*) ;; *) LB_IFACES="${LB_IFACES:+${LB_IFACES} }${x}" ;; esac
+  done
+  echo "LB_IFACES=\"${LB_IFACES}\"" > "$LB_CONF"; chmod 600 "$LB_CONF"
+  write_lb_bin
+  cat > "$LB_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG load balancer and health check
+After=network-online.target
+
+[Service]
+ExecStart=${LB_BIN} --loop
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable awg-lb >/dev/null 2>&1
+  if (( first )) || ! systemctl is-active --quiet awg-lb; then
+    rm -rf /run/awg-lb
+    systemctl restart awg-lb
+  else
+    "$LB_BIN" --sync
+  fi
+  sleep 1
+  if iptables -t nat -L AWG_LB -n >/dev/null 2>&1; then
+    ok "Load balancing active over: ${LB_IFACES}"
+  else
+    warn "AWG_LB chain was not created. Check: journalctl -u awg-lb"
+  fi
+}
+
+par_lb_update() { # Iran: balance the main tunnel + every existing extra tunnel
+  local ifs="$PAR_MASTER" k
+  for (( k = 1; k <= PAR_MAX; k++ )); do
+    [[ -f "${CFG_DIR}/awg$(par_cidx "$k").meta" ]] && ifs+=" awg$(par_cidx "$k")"
+  done
+  [[ "$ifs" == *" "* ]] || return 0
+  lb_apply "$ifs"
+}
+
+par_show_ports() { # foreign: the provider firewall must allow every pool port
+  local k all="" p
+  for (( k = 1; k <= PAR_MAX; k++ )); do
+    p=$(meta_of "${CFG_DIR}/awg$(par_cidx "$k").meta" PORTS)
+    [[ -n "$p" ]] && all+="${all:+,}${p}"
+  done
+  [[ -n "$all" ]] && warn "Open ALL these UDP ports in your PROVIDER's firewall/security group too (parallel tunnels): ${all}"
+}
+
+par_ensure() { # foreign: stage all extra tunnels | Iran: create the initial ones
+  local k n
+  par_load || die "Parallel tunnel settings or the main tunnel are missing."
+  if [[ "$P_ROLE" == "foreign" ]]; then n=${PAR_MAX}; else n=${PAR_INIT:-0}; fi
+  for (( k = 1; k <= n; k++ )); do
+    info "Parallel tunnel ${k}/${n}..."
+    ( par_make_child "$k" ) || warn "Parallel tunnel ${k} failed."
+  done
+  if [[ "$P_ROLE" == "foreign" ]]; then par_show_ports; else par_lb_update; fi
+}
+
+# Iran: called by the autoscale service when a core is saturated.
+par_cli_add() {
+  local k cidx
+  par_load || exit 1
+  [[ "$P_ROLE" == "iran" ]] || exit 0
+  for (( k = 1; k <= PAR_MAX; k++ )); do
+    cidx=$(par_cidx "$k")
+    [[ -f "${CFG_DIR}/awg${cidx}.conf" ]] && continue
+    ( par_make_child "$k" ) || { logger -t awg-autoscale "creating awg${cidx} failed"; exit 1; }
+    par_lb_update
+    logger -t awg-autoscale "parallel tunnel awg${cidx} added and load-balanced"
+    exit 0
+  done
+  logger -t awg-autoscale "maximum of ${PAR_MAX} parallel tunnels already reached"
+  exit 0
+}
+
+par_install_self() { # the autoscale service re-runs this script: keep a copy
+  local src="${BASH_SOURCE[0]:-$0}"
+  if [[ -f "$src" ]]; then
+    [[ "$(readlink -f "$src")" == "$PAR_MAIN" ]] || install -m 755 "$src" "$PAR_MAIN"
+  elif [[ ! -f "$PAR_MAIN" ]]; then
+    warn "Run this script from a saved file (not piped) so it can be kept for automatic scaling."
+    return 1
+  fi
+  return 0
+}
+
+par_refresh_self() {
+  local src="${BASH_SOURCE[0]:-$0}"
+  [[ -f "$src" && -f "$PAR_MAIN" ]] || return 0
+  [[ "$(readlink -f "$src")" == "$PAR_MAIN" ]] && return 0
+  cmp -s "$src" "$PAR_MAIN" || install -m 755 "$src" "$PAR_MAIN"
+}
+
+par_install_autoscale() {
+  [[ -d /run/systemd/system ]] || { warn "No systemd: automatic scaling is unavailable (initial parallel tunnels were still created)."; return 0; }
+  par_install_self || return 0
+  cat > "$AS_BIN" <<'AS_EOF'
+#!/usr/bin/env bash
+# Watches every CPU core. When one core spends >= PAR_THR % of its time in
+# kernel/softirq work (packet processing) for 30 s, one more parallel tunnel
+# is created and added to the load balancer.
+CONF=/etc/amnezia/amneziawg/parallel.conf
+MAIN=/usr/local/bin/netplas.sh
+sample() { awk '/^cpu[0-9]+ /{t=$2+$3+$4+$5+$6+$7+$8+$9; k=$4+$7+$8; print $1, t, k}' /proc/stat; }
+over=0; last=0
+while [[ -r "$CONF" ]]; do
+  . "$CONF"
+  THR=${PAR_THR:-90}; CD=${PAR_COOLDOWN:-300}
+  a=$(sample); sleep 5; b=$(sample)
+  max=$(paste -d' ' <(echo "$a") <(echo "$b") | awk '{dt=$5-$2; dk=$6-$3; if (dt>0) {p=100*dk/dt; if (p>m) m=p}} END{printf "%d", m}')
+  if (( max >= THR )); then over=$((over + 1)); else over=0; fi
+  now=$(date +%s)
+  if (( over >= 6 && now - last >= CD )); then
+    logger -t awg-autoscale "a CPU core is ${max}% busy -> adding a parallel tunnel"
+    flock -n /run/awg-par.lock "$MAIN" --par-add >/dev/null 2>&1
+    last=$(date +%s); over=0
+  fi
+done
+AS_EOF
+  chmod 755 "$AS_BIN"
+  cat > "$AS_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG automatic parallel tunnels (adds a tunnel when a CPU core saturates)
+After=network-online.target
+
+[Service]
+ExecStart=${AS_BIN}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now awg-autoscale >/dev/null 2>&1 && ok "Auto-scaling is active (a core >= ${PAR_THR}% for 30s -> +1 tunnel)."
+}
+
+par_disable() {
+  systemctl disable --now awg-autoscale >/dev/null 2>&1 || true
+  rm -f "$PAR_CONF" "$AS_BIN" "$AS_UNIT"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+par_enable() { # MASTER_IFACE ROLE
+  local master=$1 role=$2 max init=0 thr=90
+  read -rp "Max EXTRA parallel tunnels, 1-7 (use the SAME number on both servers) [3]: " max
+  max=${max:-3}
+  is_num "$max" && (( max >= 1 && max <= 7 )) || die "Invalid number (1-7)."
+  if [[ "$role" == "iran" ]]; then
+    read -rp "Extra tunnels to create right now, 0-${max} [1]: " init
+    init=${init:-1}
+    is_num "$init" && (( init >= 0 && init <= max )) || die "Invalid number (0-${max})."
+    read -rp "Add a tunnel automatically when one CPU core is busy above (%) [90]: " thr
+    thr=${thr:-90}
+    is_num "$thr" && (( thr >= 50 && thr <= 100 )) || die "Invalid percentage (50-100)."
+  fi
+  {
+    echo "PAR_MASTER=${master}"; echo "PAR_ROLE=${role}"; echo "PAR_MAX=${max}"
+    echo "PAR_INIT=${init}"; echo "PAR_THR=${thr}"; echo "PAR_COOLDOWN=300"
+  } > "$PAR_CONF"; chmod 600 "$PAR_CONF"
+  ensure_time_sync
+  par_ensure
+  if [[ "$role" == "iran" ]]; then
+    par_load && par_install_autoscale
+  else
+    info "Foreign side ready: ${max} idle extra tunnels are waiting for the Iran server."
+    warn "Run option 16 on the IRAN server too, with the same max (${max})."
+  fi
+}
+
+par_install_prompt() { # ROLE  (called at the end of options 1 and 2)
+  local a
+  [[ -r "$PAR_CONF" ]] && { info "Parallel tunnels are already configured (option 16)."; return 0; }
+  is_num "${IDX:-x}" && (( IDX <= 19 )) || return 0
+  echo
+  read -rp "Auto parallel tunnels (a new tunnel is added automatically when one CPU core saturates)? [Y/n]: " a
+  [[ "${a,,}" == "n" ]] && return 0
+  par_enable "$IFACE" "$1"
+}
+
+par_menu() {
+  local a idx
+  if [[ -r "$PAR_CONF" ]]; then
+    info "Parallel tunnels are ENABLED:"; sed 's/^/    /' "$PAR_CONF"
+  else
+    info "Parallel tunnels are not enabled."
+  fi
+  read -rp "[e]nable / [d]isable / [a]dd the next tunnel now / [s]tatus: " a
+  case "${a,,}" in
+    e*) pick_existing_iface
+        idx=$(meta_get IDX)
+        is_num "${idx:-x}" && (( idx <= 19 )) || die "Choose the MAIN tunnel (awg0, awg1...), not a parallel one."
+        par_enable "$IFACE" "$(meta_get ROLE)" ;;
+    d*) par_disable; ok "Auto-scaling disabled (existing tunnels are kept; remove them with option 5)." ;;
+    a*) par_load || die "Enable it first."
+        if [[ "$P_ROLE" == "iran" ]]; then par_cli_add; else par_ensure; fi ;;
+    s*) [[ -r "$PAR_CONF" ]] && par_load && overview ;;
+    *)  info "No change." ;;
+  esac
+}
+
 # ============================ MENU ============================
+case "${1:-}" in
+  --par-add)    par_cli_add; exit $? ;;
+  --par-ensure) par_ensure; exit $? ;;
+esac
+[[ -r "$PAR_CONF" ]] && par_refresh_self
+if [[ -x "$RPS_BIN" ]] && ! grep -q 'rps-v2' "$RPS_BIN" 2>/dev/null; then install_rps >/dev/null 2>&1; fi
+detect_roles
+(( N_TUNNELS > 0 )) && ensure_notrack >/dev/null 2>&1
 detect_roles
 banner
 status_bar
 build_menu
 echo
-read -rp "  Select [0-15]: " CHOICE
+read -rp "  Select [0-16]: " CHOICE
 echo
 
 case "$CHOICE" in
@@ -2105,6 +2521,7 @@ case "$CHOICE" in
   echo "${YELLOW}${BOLD}Copy this ONE token and paste it on the Iran server (option 1):${RESET}"
   echo "${CYAN}$(encode_token)${RESET}"
   echo
+  par_install_prompt foreign
   ;;
 
 1)
@@ -2167,6 +2584,7 @@ case "$CHOICE" in
   echo "${CYAN}${IR_PUB}${RESET}"
   echo
   wait_handshake || true
+  par_install_prompt iran
   ;;
 
 3)
@@ -2195,6 +2613,9 @@ case "$CHOICE" in
 
 5)
   pick_existing_iface
+  if [[ -r "$PAR_CONF" && "$IFACE" == "$(sed -n 's/^PAR_MASTER=//p' "$PAR_CONF")" ]]; then
+    par_disable; warn "Auto parallel tunnels disabled (the main tunnel is being removed). Remove extra tunnels separately with option 5."
+  fi
   UFW_LIST=$(meta_get UFW_PORTS)
   if [[ -z "$UFW_LIST" && "$(meta_get UFW_OPENED)" == "1" ]]; then
     UFW_LIST=$(meta_get PORT)   # config written by v4.3
@@ -2265,6 +2686,10 @@ case "$CHOICE" in
 
 15)
   set_mtu
+  ;;
+
+16)
+  par_menu
   ;;
 *)
   die "Invalid choice."
