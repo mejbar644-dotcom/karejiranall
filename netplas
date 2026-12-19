@@ -45,6 +45,7 @@ USE_S34=0
 ROT_OFFSET=0
 FWD_MODE="all"
 FWD_PORTS=""
+AUTO=0          # 1 inside options 1/2: no questions, best defaults
 
 # ---------- per-interface state (multi-tunnel) ----------
 set_iface() { # NAME -> every per-tunnel resource is derived from the name
@@ -124,14 +125,14 @@ valid_mtu() { is_num "${1:-}" && (( $1 >= 576 && $1 <= 1500 )); }
 ask_mtu() { # sets MTU
   local in
   info "Higher MTU (1360-1380) = fewer packets and less CPU; 1280 is the safest. Same value on both sides."
-  read -rp "Tunnel MTU [${DEFAULT_MTU}]: " in
+  if (( AUTO )); then in=""; else read -rp "Tunnel MTU [${DEFAULT_MTU}]: " in; fi
   MTU=${in:-$DEFAULT_MTU}
   valid_mtu "$MTU" || die "Invalid MTU '${MTU}' (allowed: 576-1500)."
 }
 
 ask_label() { # sets LABEL (optional, shown in the overview table)
   local in
-  read -rp "Label for this tunnel (optional, e.g. tehran-main) [none]: " in
+  if (( AUTO )); then in=""; else read -rp "Label for this tunnel (optional, e.g. tehran-main) [none]: " in; fi
   in=${in//[^A-Za-z0-9_.-]/_}
   LABEL=${in:0:14}
 }
@@ -376,23 +377,23 @@ gen_profile() {
 
 # v4.4 layout: new fields are always APPENDED so old fields never shift.
 encode_token() {
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
     "$TOKEN_VER" "$FOREIGN_IP" "$AWG_PORT" "$FR_PUB" "$PSK" \
     "$JC" "$JMIN" "$JMAX" "$S1" "$S2" "$H1" "$H2" "$H3" "$H4" \
-    "$S3" "$S4" "$MTU" "${PORTS:-}" "${IDX:-0}" "${ROT_OFFSET:-0}" \
+    "$S3" "$S4" "$MTU" "${PORTS:-}" "${IDX:-0}" "${ROT_OFFSET:-0}" "${PAR_MAX_T:-}" \
     | base64 -w0
 }
 
 decode_token() {
   local raw; raw=$(echo "$1" | tr -d ' \n\r' | base64 -d 2>/dev/null) || die "Invalid token."
   local V="" TOKEN_MTU=""
-  FOREIGN_IP=""; AWG_PORT=""; FR_PUB=""; PSK=""; PORTS=""; TOKEN_IDX=0; ROT_OFFSET=0
+  FOREIGN_IP=""; AWG_PORT=""; FR_PUB=""; PSK=""; PORTS=""; TOKEN_IDX=0; ROT_OFFSET=0; PAR_MAX_T=""
   JC=""; JMIN=""; JMAX=""; S1=""; S2=""; S3=0; S4=0; H1=""; H2=""; H3=""; H4=""
   IFS='|' read -r V _ <<< "$raw"
 
   case "$V" in
     v4.5)  # ...|S3|S4|MTU|PORTS|IDX|ROT_OFFSET
-      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU PORTS TOKEN_IDX ROT_OFFSET <<< "$raw" ;;
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU PORTS TOKEN_IDX ROT_OFFSET PAR_MAX_T <<< "$raw" ;;
     v4.4)  # ...|S1|S2|H1..H4|S3|S4|MTU|PORTS
       IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU PORTS <<< "$raw" ;;
     v4.3)  # ...|S1|S2|H1..H4|S3|S4|MTU   (no rotation)
@@ -411,6 +412,7 @@ decode_token() {
     is_num "${!v}" || die "Token field ${v} is invalid (${!v:-empty})."
   done
   (( TOKEN_IDX <= 255 )) || die "Token tunnel number is invalid."
+  is_num "${PAR_MAX_T:-}" || PAR_MAX_T=""
   if [[ -n "$PORTS" ]]; then
     for pp in ${PORTS//,/ }; do
       is_num "$pp" && (( pp >= 1 && pp <= 65535 )) || die "Token port pool is invalid."
@@ -851,7 +853,7 @@ rps_menu() {
 ask_s4() { # sets S4_MODE
   local a
   echo "S4 padding: 1) normal 10-30 bytes   2) low 4-8 (busy servers)   3) off"
-  read -rp "Choice [1]: " a
+  if (( AUTO )); then a=""; else read -rp "Choice [1]: " a; fi
   case "$a" in 2) S4_MODE=low ;; 3) S4_MODE=off ;; *) S4_MODE=normal ;; esac
 }
 
@@ -1251,7 +1253,8 @@ EOF
     cat <<'EOF'
 # Idempotent: computes today's port, and if the config differs, rewrites it and
 # restarts the tunnel. Safe against missed runs, reboots and downtime.
-# Modes: (default) loop every 20s | --once (cron / emergency) | --print
+# rot-v3
+# Modes: (default) loop every 5s | --once (cron / emergency) | --print
 
 meta_get() { sed -n "s/^$1=//p" "$META" 2>/dev/null | head -n1; }
 load_meta() {
@@ -1285,7 +1288,7 @@ rotate_once() {
   [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1 && return 0
 
   if [[ "${1:-}" == "stagger" && "$new" != "$cur" ]]; then
-    local idx; idx=$(meta_get IDX); sleep $(( ${idx:-0} % 8 * 45 ))
+    local idx; idx=$(meta_get IDX); sleep $(( ${idx:-0} % 8 * 1 ))
   fi
 
   exec 9>"$LOCK"
@@ -1308,6 +1311,23 @@ rotate_once() {
   sed -i -E "s/^PORT=.*/PORT=${new}/" "$META"
   date +%s > "$LAST"
 
+  # zero-downtime: change the listen port (and on Iran the endpoint) on the LIVE interface;
+  # a restart is only the fallback
+  if [[ "$new" != "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1; then
+    live=0
+    if [[ "$ROLE" == "iran" ]]; then
+      peer=$(awg show "$IFACE" peers 2>/dev/null | head -n1)
+      host=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "$CFG" | head -n1)
+      if [[ -n "$peer" && -n "$host" ]] && awg set "$IFACE" listen-port "$new" peer "$peer" endpoint "${host}:${new}" 2>/dev/null; then live=1; fi
+    else
+      awg set "$IFACE" listen-port "$new" 2>/dev/null && live=1
+    fi
+    if (( live )) && [[ "$(awg show "$IFACE" listen-port 2>/dev/null)" == "$new" ]]; then
+      logger -t awg-rotate "${IFACE}: port ${cur} -> ${new} applied live (no restart)"
+      exec 9>&-; return 0
+    fi
+  fi
+
   set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
   if systemctl is-enabled --quiet "awg-quick@${IFACE}" 2>/dev/null; then
     systemctl restart "awg-quick@${IFACE}"
@@ -1329,7 +1349,7 @@ fi
 
 while true; do
   rotate_once stagger
-  sleep 20
+  sleep 5
 done
 EOF
   } > "$ROTATE_BIN"
@@ -1486,7 +1506,7 @@ pick_new_iface() { # [preferred-name]
     while [[ -e "${CFG_DIR}/awg${n}.conf" || -e "/sys/class/net/awg${n}" ]]; do n=$((n + 1)); done
     def="awg${n}"
   fi
-  read -rp "Interface name [${def}]: " in
+  if (( AUTO )); then in=""; else read -rp "Interface name [${def}]: " in; fi
   in=${in:-$def}
   [[ "$in" =~ ^awg[0-9]{1,3}$ ]] || die "Interface name must look like awg0, awg1, ..."
   [[ ! -e "${CFG_DIR}/${in}.conf" && ! -e "/sys/class/net/${in}" ]] || die "'${in}' already exists."
@@ -1528,7 +1548,7 @@ ask_forward_mode() {
   echo "Forwarding mode on this Iran server:"
   echo "  1 - forward ALL ports except the KEEP list   (default)"
   echo "  2 - forward ONLY specific ports / ranges     (e.g. 20000:30000,8443)"
-  local fm; read -rp "Choice [1]: " fm
+  local fm=""; (( AUTO )) || read -rp "Choice [1]: " fm
   if [[ "${fm:-1}" == "2" ]]; then
     read -rp "Ports/ranges to forward (TCP+UDP): " FWD_PORTS
     FWD_PORTS=${FWD_PORTS// /}
@@ -1561,7 +1581,7 @@ edit_forwarding() {
   echo "  Keep TCP ports : ${KEEP_TCP_PORTS}"
   echo "  Forward mode   : ${FWD_MODE} ${FWD_PORTS}"
   echo
-  read -rp "TCP ports to KEEP on this Iran server [${KEEP_TCP_PORTS}]: " kp
+  if (( AUTO )); then kp=""; else read -rp "TCP ports to KEEP on this Iran server [${KEEP_TCP_PORTS}]: " kp; fi
   KEEP_TCP_PORTS=${kp:-$KEEP_TCP_PORTS}
   ensure_ssh_port_kept
   validate_port_list "$KEEP_TCP_PORTS" || die "Invalid KEEP_TCP_PORTS '${KEEP_TCP_PORTS}'. Use ports/ranges like 22,80,443,10000:10100 - max 15 entries (a range counts as 2; the detected SSH port is included)."
@@ -1806,6 +1826,7 @@ quick_add_iran() {
   src=$(find_foreign_src) || die "No foreign tunnel exists on this server yet. Run option 2 first."
   srcm="${CFG_DIR}/${src}.meta"; srcconf="${CFG_DIR}/${src}.conf"
   info "Quick-Add: inheriting settings from ${src}."
+  PAR_MAX_T=$(par_auto_max)
 
   # --- inherited settings ---
   FOREIGN_IP=$(meta_of "$srcm" TOKEN | base64 -d 2>/dev/null | cut -d'|' -f2)
@@ -2092,6 +2113,12 @@ PAR_CONF="${CFG_DIR}/parallel.conf"
 PAR_MAIN="/usr/local/bin/netplas.sh"
 AS_BIN="/usr/local/bin/awg-autoscale.sh"
 AS_UNIT="/etc/systemd/system/awg-autoscale.service"
+
+par_auto_max() { # extra tunnels allowed = CPU cores - 1, between 1 and 7
+  local c m; c=$(nproc --all 2>/dev/null || nproc); m=$((c - 1))
+  (( m < 1 )) && m=1; (( m > 7 )) && m=7
+  echo "$m"
+}
 
 par_hash() { printf '%s' "$1" | sha256sum | cut -c1-64; }
 
@@ -2384,14 +2411,22 @@ par_disable() {
 
 par_enable() { # MASTER_IFACE ROLE
   local master=$1 role=$2 max init=0 thr=90
-  read -rp "Max EXTRA parallel tunnels, 1-7 (use the SAME number on both servers) [3]: " max
-  max=${max:-3}
+  if (( AUTO )); then
+    max=$(par_auto_max)   # CPU cores - 1 (1..7)
+    # both servers must agree: the foreign server's value travels inside the token
+    if is_num "${PAR_MAX_T:-}" && (( PAR_MAX_T >= 1 )); then
+      if [[ "$role" == "foreign" ]] || (( PAR_MAX_T < max )); then max=$PAR_MAX_T; fi
+    fi
+  else
+    read -rp "Max EXTRA parallel tunnels, 1-7 (use the SAME number on both servers) [auto: $(par_auto_max)]: " max
+    max=${max:-$(par_auto_max)}
+  fi
   is_num "$max" && (( max >= 1 && max <= 7 )) || die "Invalid number (1-7)."
   if [[ "$role" == "iran" ]]; then
-    read -rp "Extra tunnels to create right now, 0-${max} [1]: " init
+    if (( AUTO )); then init=""; else read -rp "Extra tunnels to create right now, 0-${max} [1]: " init; fi
     init=${init:-1}
     is_num "$init" && (( init >= 0 && init <= max )) || die "Invalid number (0-${max})."
-    read -rp "Add a tunnel automatically when one CPU core is busy above (%) [90]: " thr
+    if (( AUTO )); then thr=""; else read -rp "Add a tunnel automatically when one CPU core is busy above (%) [90]: " thr; fi
     thr=${thr:-90}
     is_num "$thr" && (( thr >= 50 && thr <= 100 )) || die "Invalid percentage (50-100)."
   fi
@@ -2405,17 +2440,16 @@ par_enable() { # MASTER_IFACE ROLE
     par_load && par_install_autoscale
   else
     info "Foreign side ready: ${max} idle extra tunnels are waiting for the Iran server."
-    warn "Run option 16 on the IRAN server too, with the same max (${max})."
+    (( AUTO )) || warn "Run option 16 on the IRAN server too, with the same max (${max})."
   fi
 }
 
 par_install_prompt() { # ROLE  (called at the end of options 1 and 2)
-  local a
+  local a AUTO=1   # everything below is chosen automatically (CPU based)
   [[ -r "$PAR_CONF" ]] && { info "Parallel tunnels are already configured (option 16)."; return 0; }
   is_num "${IDX:-x}" && (( IDX <= 19 )) || return 0
   echo
-  read -rp "Auto parallel tunnels (a new tunnel is added automatically when one CPU core saturates)? [Y/n]: " a
-  [[ "${a,,}" == "n" ]] && return 0
+  info "Auto parallel tunnels: up to $(par_auto_max) extra tunnels, added automatically when one CPU core passes 90%."
   par_enable "$IFACE" "$1"
 }
 
@@ -2440,6 +2474,52 @@ par_menu() {
   esac
 }
 
+# Re-installs the rotation service of every tunnel (picks up script fixes).
+rot_refresh_all() {
+  local x
+  for x in $(list_ifaces); do
+    (
+      set_iface "$x"
+      PORTS=$(meta_get PORTS)
+      [[ -n "$PORTS" ]] || exit 0
+      install_rotation >/dev/null 2>&1
+      systemctl restart "awg-rotate@${x}" >/dev/null 2>&1 || true
+    )
+  done
+}
+
+# Removes ONE tunnel ($IFACE / $CFG / $META must be set by set_iface). Used by option 5.
+uninstall_tunnel() {
+  local p UFW_LIST
+  if [[ -r "$PAR_CONF" && "$IFACE" == "$(sed -n 's/^PAR_MASTER=//p' "$PAR_CONF")" ]]; then
+    par_disable; warn "Auto parallel tunnels disabled (the main tunnel is being removed). Remove extra tunnels separately with option 5."
+  fi
+  UFW_LIST=$(meta_get UFW_PORTS)
+  if [[ -z "$UFW_LIST" && "$(meta_get UFW_OPENED)" == "1" ]]; then
+    UFW_LIST=$(meta_get PORT)   # config written by v4.3
+  fi
+  if grep -qw "$IFACE" "$LB_CONF" 2>/dev/null; then
+    lb_remove; warn "Load balancing removed; enable it again with option 14 if needed."
+  fi
+  remove_rotation     # first, so it cannot re-create the interface
+  remove_watchdog
+  systemctl disable --now "awg-quick@${IFACE}" >/dev/null 2>&1 || true
+  awg-quick down "$IFACE" >/dev/null 2>&1 || true
+  vnstat --remove --force -i "$IFACE" >/dev/null 2>&1 || true
+  if [[ -n "$UFW_LIST" ]] && command -v ufw >/dev/null 2>&1; then
+    for p in ${UFW_LIST//,/ }; do ufw delete allow "${p}/udp" >/dev/null 2>&1; done
+  fi
+  rm -rf "/etc/systemd/system/awg-quick@${IFACE}.service.d"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  rm -f "$CFG" "$META"
+  if ! ls "${CFG_DIR}"/*.meta >/dev/null 2>&1; then   # last tunnel gone -> shared files too
+    remove_rps
+    rm -rf "$CFG_DIR" /etc/sysctl.d/99-awg.conf /etc/sysctl.d/99-awg-conntrack.conf \
+       /etc/modules-load.d/amneziawg.conf /etc/modules-load.d/nf_conntrack.conf /etc/modprobe.d/awg-nf_conntrack.conf
+  fi
+  ok "Cleaned up ${IFACE}."
+}
+
 # ============================ MENU ============================
 case "${1:-}" in
   --par-add)    par_cli_add; exit $? ;;
@@ -2447,6 +2527,7 @@ case "${1:-}" in
 esac
 [[ -r "$PAR_CONF" ]] && par_refresh_self
 if [[ -x "$RPS_BIN" ]] && ! grep -q 'rps-v2' "$RPS_BIN" 2>/dev/null; then install_rps >/dev/null 2>&1; fi
+if [[ -x "$ROTATE_BIN" ]] && ! grep -q 'rot-v3' "$ROTATE_BIN" 2>/dev/null; then rot_refresh_all; fi
 detect_roles
 (( N_TUNNELS > 0 )) && ensure_notrack >/dev/null 2>&1
 detect_roles
@@ -2459,20 +2540,21 @@ echo
 
 case "$CHOICE" in
 2)
+  PAR_MAX_T=$(par_auto_max)
   pick_new_iface
   assign_subnet "${IFACE#awg}"
   ask_label
   install_tools; setup_backend; sysctl_tuning
   NIC=$(main_iface); [[ -n "$NIC" ]] || die "Cannot detect default network interface."
   FOREIGN_IP=$(pub_ip)
-  read -rp "Enter FOREIGN server public IP [${FOREIGN_IP:-none}]: " in_ip
+  if (( AUTO )) && [[ -n "$FOREIGN_IP" ]]; then in_ip=""; else read -rp "Enter FOREIGN server public IP [${FOREIGN_IP:-none}]: " in_ip; fi
   FOREIGN_IP=${in_ip:-$FOREIGN_IP}
   [[ -n "$FOREIGN_IP" ]] || die "Foreign IP is required."
 
   PRIV=$(awg genkey); FR_PUB=$(echo "$PRIV" | awg pubkey); PSK=$(awg genpsk)
   ROT_OFFSET=0
 
-  read -rp "Enable daily port rotation (10 random ports, switch at 06:00 Iran time)? [Y/n]: " rot
+  if (( AUTO )); then rot=""; else read -rp "Enable daily port rotation (10 random ports, switch at 06:00 Iran time)? [Y/n]: " rot; fi
   if [[ "${rot,,}" == "n" ]]; then
     PORTS=""
     DEF_PORT=$(rnd 20000 60000)
@@ -2491,7 +2573,7 @@ case "$CHOICE" in
   ask_mtu
   [[ $USE_S34 -eq 1 ]] && ask_s4
 
-  read -rp "Enable RPS tuning (spread UDP packet load over all CPU cores)? [Y/n]: " rps_ans
+  if (( AUTO )); then rps_ans=""; else read -rp "Enable RPS tuning (spread UDP packet load over all CPU cores)? [Y/n]: " rps_ans; fi
   [[ "${rps_ans,,}" == "n" ]] || install_rps
 
   gen_profile
@@ -2554,13 +2636,13 @@ case "$CHOICE" in
     ask_mtu
   fi
 
-  read -rp "TCP ports to KEEP on this Iran server [${KEEP_TCP_PORTS}]: " kp
+  if (( AUTO )); then kp=""; else read -rp "TCP ports to KEEP on this Iran server [${KEEP_TCP_PORTS}]: " kp; fi
   KEEP_TCP_PORTS=${kp:-$KEEP_TCP_PORTS}
   ensure_ssh_port_kept
   validate_port_list "$KEEP_TCP_PORTS" || die "Invalid KEEP_TCP_PORTS '${KEEP_TCP_PORTS}'. Use ports/ranges like 22,80,443,10000:10100 - max 15 entries (a range counts as 2; the detected SSH port is included)."
   ask_forward_mode
 
-  read -rp "Enable RPS tuning (spread packet load over all CPU cores)? [Y/n]: " rps_ans
+  if (( AUTO )); then rps_ans=""; else read -rp "Enable RPS tuning (spread packet load over all CPU cores)? [Y/n]: " rps_ans; fi
   [[ "${rps_ans,,}" == "n" ]] || install_rps
 
   PRIV=$(awg genkey); IR_PUB=$(echo "$PRIV" | awg pubkey)
@@ -2612,34 +2694,26 @@ case "$CHOICE" in
   ;;
 
 5)
-  pick_existing_iface
-  if [[ -r "$PAR_CONF" && "$IFACE" == "$(sed -n 's/^PAR_MASTER=//p' "$PAR_CONF")" ]]; then
-    par_disable; warn "Auto parallel tunnels disabled (the main tunnel is being removed). Remove extra tunnels separately with option 5."
+  mapfile -t ALL_T < <(list_ifaces)
+  (( ${#ALL_T[@]} > 0 )) || die "No tunnel is configured on this server yet."
+  RM_ALL=y
+  if (( ${#ALL_T[@]} > 1 )); then
+    echo "Tunnels here: ${ALL_T[*]}"
+    read -rp "Remove ALL ${#ALL_T[@]} tunnels? [Y/n] (n = choose a single one): " RM_ALL
+    RM_ALL=${RM_ALL:-y}
   fi
-  UFW_LIST=$(meta_get UFW_PORTS)
-  if [[ -z "$UFW_LIST" && "$(meta_get UFW_OPENED)" == "1" ]]; then
-    UFW_LIST=$(meta_get PORT)   # config written by v4.3
+  if [[ "${RM_ALL,,}" != "n" ]]; then
+    par_disable
+    for t in "${ALL_T[@]}"; do
+      set_iface "$t"; ti=$(meta_get IDX); set_subnet "${ti:-0}"
+      uninstall_tunnel
+    done
+    rm -f "$PAR_MAIN" "$LB_BIN" "$LB_UNIT"
+    ok "All tunnels were removed."
+  else
+    pick_existing_iface
+    uninstall_tunnel
   fi
-  if grep -qw "$IFACE" "$LB_CONF" 2>/dev/null; then
-    lb_remove; warn "Load balancing removed; enable it again with option 14 if needed."
-  fi
-  remove_rotation     # first, so it cannot re-create the interface
-  remove_watchdog
-  systemctl disable --now "awg-quick@${IFACE}" >/dev/null 2>&1 || true
-  awg-quick down "$IFACE" >/dev/null 2>&1 || true
-  vnstat --remove --force -i "$IFACE" >/dev/null 2>&1 || true
-  if [[ -n "$UFW_LIST" ]] && command -v ufw >/dev/null 2>&1; then
-    for p in ${UFW_LIST//,/ }; do ufw delete allow "${p}/udp" >/dev/null 2>&1; done
-  fi
-  rm -rf "/etc/systemd/system/awg-quick@${IFACE}.service.d"
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  rm -f "$CFG" "$META"
-  if ! ls "${CFG_DIR}"/*.meta >/dev/null 2>&1; then   # last tunnel gone -> shared files too
-    remove_rps
-    rm -rf "$CFG_DIR" /etc/sysctl.d/99-awg.conf /etc/sysctl.d/99-awg-conntrack.conf \
-       /etc/modules-load.d/amneziawg.conf /etc/modules-load.d/nf_conntrack.conf /etc/modprobe.d/awg-nf_conntrack.conf
-  fi
-  ok "Cleaned up ${IFACE}."
   ;;
 
 6)
