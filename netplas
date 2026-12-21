@@ -1253,7 +1253,7 @@ EOF
     cat <<'EOF'
 # Idempotent: computes today's port, and if the config differs, rewrites it and
 # restarts the tunnel. Safe against missed runs, reboots and downtime.
-# rot-v3
+# rot-v4
 # Modes: (default) loop every 5s | --once (cron / emergency) | --print
 
 meta_get() { sed -n "s/^$1=//p" "$META" 2>/dev/null | head -n1; }
@@ -1276,6 +1276,12 @@ if [[ "${1:-}" == "--print" ]]; then
   exit 0
 fi
 
+stagger_delay() { # seconds after 06:00 Iran time at which THIS tunnel switches
+  local idx pos; idx=$(meta_get IDX); idx=${idx:-0}
+  if (( idx >= 100 )); then pos=$(( (idx - 100) % 8 + 1 )); else pos=$(( idx % 8 )); fi
+  echo $(( pos * 120 ))
+}
+
 rotate_once() {
   load_meta   # re-read: ROT_OFFSET can change at runtime (emergency switch)
   [[ -n "$PORTS" && -n "$PSK" && -f "$CFG" ]] || return 0
@@ -1287,8 +1293,13 @@ rotate_once() {
   # (a failed restart must be retried on the next loop)
   [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1 && return 0
 
+  # Spread the daily switch of parallel tunnels over time: main tunnel at 06:00,
+  # each extra tunnel 2 minutes after the previous one. Both servers use the same
+  # absolute schedule, so they stay in step. After a reboot / missed run (more than
+  # 16 minutes past 06:00) a tunnel is corrected immediately.
   if [[ "${1:-}" == "stagger" && "$new" != "$cur" ]]; then
-    local idx; idx=$(meta_get IDX); sleep $(( ${idx:-0} % 8 * 1 ))
+    local since; since=$(( ( $(date -u +%s) - 9000 ) % 86400 ))
+    (( since < $(stagger_delay) )) && return 0
   fi
 
   exec 9>"$LOCK"
@@ -2113,6 +2124,8 @@ PAR_CONF="${CFG_DIR}/parallel.conf"
 PAR_MAIN="/usr/local/bin/netplas.sh"
 AS_BIN="/usr/local/bin/awg-autoscale.sh"
 AS_UNIT="/etc/systemd/system/awg-autoscale.service"
+NIGHT_BIN="/usr/local/bin/awg-night.sh"
+NIGHT_UNIT="/etc/systemd/system/awg-night.service"
 
 par_auto_max() { # extra tunnels allowed = CPU cores - 1, between 1 and 7
   local c m; c=$(nproc --all 2>/dev/null || nproc); m=$((c - 1))
@@ -2329,6 +2342,11 @@ par_cli_add() {
   local k cidx
   par_load || exit 1
   [[ "$P_ROLE" == "iran" ]] || exit 0
+  if par_in_night; then
+    logger -t awg-autoscale "night pause window (${PAR_NIGHT_START:-1}:00-${PAR_NIGHT_END:-7}:00 Iran time): not adding tunnels"
+    info "Night pause window is active: no tunnel added."
+    exit 0
+  fi
   for (( k = 1; k <= PAR_MAX; k++ )); do
     cidx=$(par_cidx "$k")
     [[ -f "${CFG_DIR}/awg${cidx}.conf" ]] && continue
@@ -2403,7 +2421,98 @@ EOF
   systemctl enable --now awg-autoscale >/dev/null 2>&1 && ok "Auto-scaling is active (a core >= ${PAR_THR}% for 30s -> +1 tunnel)."
 }
 
+par_conf_set() { # KEY VALUE
+  if grep -q "^$1=" "$PAR_CONF" 2>/dev/null; then sed -i -E "s|^$1=.*|$1=$2|" "$PAR_CONF"; else echo "$1=$2" >> "$PAR_CONF"; fi
+}
+
+par_in_night() { # true while the nightly pause of parallel tunnels is active (Iran time = UTC+3:30)
+  local h st en
+  [[ "${PAR_NIGHT:-on}" == "off" ]] && return 1
+  st=${PAR_NIGHT_START:-1}; en=${PAR_NIGHT_END:-7}
+  h=$(( ( $(date -u +%s) + 12600 ) % 86400 / 3600 ))
+  if (( st < en )); then (( h >= st && h < en )); else (( h >= st || h < en )); fi
+}
+
+# Parallel tunnels (idx >= 100) are switched OFF during the night window and
+# switched ON again afterwards; runs on BOTH servers with the same schedule.
+par_install_night() {
+  [[ -d /run/systemd/system ]] || return 0
+  cat > "$NIGHT_BIN" <<'NT_EOF'
+#!/usr/bin/env bash
+# awg-night v1
+CFG_DIR=/etc/amnezia/amneziawg
+CONF=$CFG_DIR/parallel.conf
+RUN=/run/awg-night; mkdir -p "$RUN"
+while [[ -r "$CONF" ]]; do
+  PAR_NIGHT=on; PAR_NIGHT_START=1; PAR_NIGHT_END=7
+  . "$CONF"
+  h=$(( ( $(date -u +%s) + 12600 ) % 86400 / 3600 )); night=0
+  if [[ "$PAR_NIGHT" != "off" ]]; then
+    if (( PAR_NIGHT_START < PAR_NIGHT_END )); then
+      (( h >= PAR_NIGHT_START && h < PAR_NIGHT_END )) && night=1
+    else
+      (( h >= PAR_NIGHT_START || h < PAR_NIGHT_END )) && night=1
+    fi
+  fi
+  for f in "$CFG_DIR"/*.meta; do
+    [[ -e "$f" ]] || continue
+    x=$(basename "$f" .meta)
+    idx=$(sed -n 's/^IDX=//p' "$f" | head -n1)
+    [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 100 )) || continue
+    if (( night )); then
+      if ip link show "$x" >/dev/null 2>&1 || [[ ! -e "$RUN/$x" ]]; then
+        systemctl stop "awg-watchdog@$x" "awg-rotate@$x" >/dev/null 2>&1
+        systemctl stop "awg-quick@$x" >/dev/null 2>&1
+        if ip link show "$x" >/dev/null 2>&1; then
+          awg-quick down "$x" >/dev/null 2>&1 || ip link del "$x" >/dev/null 2>&1
+        fi
+        touch "$RUN/$x"
+        logger -t awg-night "${x}: paused for the night window"
+      fi
+    elif [[ -e "$RUN/$x" ]]; then
+      systemctl start "awg-quick@$x" >/dev/null 2>&1
+      systemctl start "awg-rotate@$x" >/dev/null 2>&1
+      systemctl start "awg-watchdog@$x" >/dev/null 2>&1
+      rm -f "$RUN/$x"
+      logger -t awg-night "${x}: resumed"
+    fi
+  done
+  sleep 30
+done
+NT_EOF
+  chmod 755 "$NIGHT_BIN"
+  cat > "$NIGHT_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG parallel tunnels night pause
+After=network-online.target
+
+[Service]
+ExecStart=${NIGHT_BIN}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable awg-night >/dev/null 2>&1
+  systemctl restart awg-night >/dev/null 2>&1 && ok "Night pause active: parallel tunnels sleep ${PAR_NIGHT_START:-1}:00-${PAR_NIGHT_END:-7}:00 Iran time (both servers)."
+}
+
+par_night_wake() { # bring back tunnels that the night pause stopped
+  local m x
+  for m in /run/awg-night/*; do
+    [[ -e "$m" ]] || continue
+    x=$(basename "$m")
+    systemctl start "awg-quick@$x" "awg-rotate@$x" "awg-watchdog@$x" >/dev/null 2>&1 || true
+    rm -f "$m"
+  done
+}
+
 par_disable() {
+  par_night_wake
+  systemctl disable --now awg-night >/dev/null 2>&1 || true
+  rm -f "$NIGHT_BIN" "$NIGHT_UNIT"
   systemctl disable --now awg-autoscale >/dev/null 2>&1 || true
   rm -f "$PAR_CONF" "$AS_BIN" "$AS_UNIT"
   systemctl daemon-reload >/dev/null 2>&1 || true
@@ -2433,9 +2542,11 @@ par_enable() { # MASTER_IFACE ROLE
   {
     echo "PAR_MASTER=${master}"; echo "PAR_ROLE=${role}"; echo "PAR_MAX=${max}"
     echo "PAR_INIT=${init}"; echo "PAR_THR=${thr}"; echo "PAR_COOLDOWN=300"
+    echo "PAR_NIGHT=on"; echo "PAR_NIGHT_START=1"; echo "PAR_NIGHT_END=7"
   } > "$PAR_CONF"; chmod 600 "$PAR_CONF"
   ensure_time_sync
   par_ensure
+  par_install_night
   if [[ "$role" == "iran" ]]; then
     par_load && par_install_autoscale
   else
@@ -2454,13 +2565,14 @@ par_install_prompt() { # ROLE  (called at the end of options 1 and 2)
 }
 
 par_menu() {
-  local a idx
+  local a idx k t ti ns ne
+  local -a kids=()
   if [[ -r "$PAR_CONF" ]]; then
     info "Parallel tunnels are ENABLED:"; sed 's/^/    /' "$PAR_CONF"
   else
     info "Parallel tunnels are not enabled."
   fi
-  read -rp "[e]nable / [d]isable / [a]dd the next tunnel now / [s]tatus: " a
+  read -rp "[e]nable / [d]isable / [a]dd the next tunnel now / [r]emove ALL parallel tunnels (keep main) / [n]ight pause hours / [s]tatus: " a
   case "${a,,}" in
     e*) pick_existing_iface
         idx=$(meta_get IDX)
@@ -2469,6 +2581,30 @@ par_menu() {
     d*) par_disable; ok "Auto-scaling disabled (existing tunnels are kept; remove them with option 5)." ;;
     a*) par_load || die "Enable it first."
         if [[ "$P_ROLE" == "iran" ]]; then par_cli_add; else par_ensure; fi ;;
+    r*) par_load || die "Parallel tunnels are not enabled."
+        for (( k = 1; k <= 7; k++ )); do
+          [[ -f "${CFG_DIR}/awg$(par_cidx "$k").meta" ]] && kids+=("awg$(par_cidx "$k")")
+        done
+        par_disable
+        lb_remove
+        for t in "${kids[@]}"; do
+          set_iface "$t"; ti=$(meta_get IDX); set_subnet "${ti:-0}"
+          uninstall_tunnel
+        done
+        ok "Removed ${#kids[@]} parallel tunnel(s); the main tunnel was kept. Run this on BOTH servers." ;;
+    n*) par_load || die "Enable parallel tunnels first."
+        read -rp "Night pause START hour 0-23 Iran time [${PAR_NIGHT_START:-1}] (type off to disable the pause): " ns
+        if [[ "${ns,,}" == "off" ]]; then
+          par_conf_set PAR_NIGHT off; ok "Night pause disabled (tunnels resume within 30 s)."
+        else
+          ns=${ns:-${PAR_NIGHT_START:-1}}
+          read -rp "Night pause END hour 0-23 Iran time [${PAR_NIGHT_END:-7}]: " ne
+          ne=${ne:-${PAR_NIGHT_END:-7}}
+          is_num "$ns" && is_num "$ne" && (( ns <= 23 && ne <= 23 && ns != ne )) || die "Invalid hours."
+          par_conf_set PAR_NIGHT on; par_conf_set PAR_NIGHT_START "$ns"; par_conf_set PAR_NIGHT_END "$ne"
+          ok "Night pause: ${ns}:00 - ${ne}:00 Iran time. Set the SAME hours on the other server."
+        fi
+        par_install_night ;;
     s*) [[ -r "$PAR_CONF" ]] && par_load && overview ;;
     *)  info "No change." ;;
   esac
@@ -2526,8 +2662,9 @@ case "${1:-}" in
   --par-ensure) par_ensure; exit $? ;;
 esac
 [[ -r "$PAR_CONF" ]] && par_refresh_self
+if [[ -r "$PAR_CONF" ]] && ! grep -q 'awg-night v1' "$NIGHT_BIN" 2>/dev/null; then par_install_night >/dev/null 2>&1; fi
 if [[ -x "$RPS_BIN" ]] && ! grep -q 'rps-v2' "$RPS_BIN" 2>/dev/null; then install_rps >/dev/null 2>&1; fi
-if [[ -x "$ROTATE_BIN" ]] && ! grep -q 'rot-v3' "$ROTATE_BIN" 2>/dev/null; then rot_refresh_all; fi
+if [[ -x "$ROTATE_BIN" ]] && ! grep -q 'rot-v4' "$ROTATE_BIN" 2>/dev/null; then rot_refresh_all; fi
 detect_roles
 (( N_TUNNELS > 0 )) && ensure_notrack >/dev/null 2>&1
 detect_roles
